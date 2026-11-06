@@ -187,6 +187,8 @@ def compile_packed(
                 alpha_reciprocal=query.global_scale_kind == "reciprocal",
                 input_k=query.in_features,
                 device_ordinal=ordinal,
+                # Weight tiles stream before the activation producer completes.
+                programmatic_serialization=query.recipe == "mxfp8",
             )
             programs = {"gemm": gemm, **activation_program}
             if slices > 1:

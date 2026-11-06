@@ -227,6 +227,8 @@ class DenseGemmKernel:
                 raise ValueError(
                     "transposed IQ2_XS requires an eight-row tile without split-K"
                 )
+            if programmatic_serialization and self.a16_block:
+                raise ValueError("programmatic A16 launches support MXFP8 and NVFP4 weights only")
         # When set, A/B operands are MX codes carried in Float8E4M3FN
         # byte-containers: the whole kernel runs the MXFP8 smem/TMA/ldmatrix
         # machinery, and only the mainloop MMA is emitted as the inline
@@ -3381,7 +3383,20 @@ class DenseGemmKernel:
                             # dependency. Issue both TMA transfers before
                             # waiting; the barrier still includes the later
                             # A/SFA transfers before MMA can consume the tile.
-                            if cutlass.const_expr(
+                            # A16 issues only its weight values here, with the
+                            # cache policy of its ordinary path; its scales
+                            # follow the activation transfer below.
+                            if cutlass.const_expr(self.a16 and self.b_tile_major):
+                                cute.copy(
+                                    tma_atom_b,
+                                    tBgB_k,
+                                    tBsB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                    cache_policy=Int64(0x12F0000000000000),
+                                )
+                            elif cutlass.const_expr(
                                 self.evict_first or self.occupancy > 1
                             ):
                                 cache_policy = (
@@ -3407,14 +3422,15 @@ class DenseGemmKernel:
                                         mainloop_producer_state
                                     ),
                                 )
-                            cute.copy(
-                                tma_atom_sfb,
-                                tBgSFB_k,
-                                tBsSFB_pipe,
-                                tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
-                                    mainloop_producer_state
-                                ),
-                            )
+                            if cutlass.const_expr(not self.a16):
+                                cute.copy(
+                                    tma_atom_sfb,
+                                    tBgSFB_k,
+                                    tBsSFB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                )
                             if _k_tile == 0:
                                 cute.arch.griddepcontrol_wait()
                                 if cutlass.const_expr(self.split_k_slices > 1):

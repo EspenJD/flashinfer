@@ -30,10 +30,14 @@ class WeightOnlySplitKReduce:
             grid=((Int64(m) * self.n + 255) // 256, 1, 1),
             block=(256, 1, 1),
             stream=stream,
+            # The GEMM releases this launch once its CTAs start; partials are read after the wait.
+            use_pdl=True,
         )
 
     @cute.kernel
     def kernel(self, partials: cute.Pointer, output: cute.Pointer, m: Int32):
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
         offset = Int64(cute.arch.block_idx()[0]) * 256 + cute.arch.thread_idx()[0]
         size = Int64(m) * self.n
         if offset < size:
