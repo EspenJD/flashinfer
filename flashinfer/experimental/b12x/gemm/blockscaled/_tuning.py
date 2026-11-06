@@ -331,6 +331,10 @@ def _a16_default_config(query, device):
 # caps it near 150 TFLOPS on SM120 (BF16 GEMM ~420). From this many rows a prepared
 # A16 call expands the weight into caller scratch once and runs a BF16 GEMM instead.
 MXFP8_A16_DEQUANT_MIN_ROWS = 128
+# The expansion costs about one BF16 weight write and read per call, so below this
+# many rows the packed kernel can still win: preparation races both lowerings there
+# and keeps only the expansion from here on (measured crossover on SM120, 2026-11-06).
+MXFP8_A16_DEQUANT_RACE_ROWS = 1024
 # The expanded weight lives in shared caller scratch, at most this many bytes at a
 # time: a larger weight (e.g. Ripple's 81920x5120 gate_up, 839 MB in BF16) expands in
 # balanced N slices, each followed by its own BF16 GEMM into those output columns, so
@@ -611,7 +615,10 @@ def _tuning_parameters(query, device):
         )
 
     def expanded_a16(parameters):
-        return parameters["a16_backend"] == "auto"
+        return (
+            parameters["a16_backend"] == "auto"
+            or query.num_tokens < MXFP8_A16_DEQUANT_RACE_ROWS
+        )
 
     def dense_tile_n(parameters):
         dense = parameters["dense_config"]
@@ -689,7 +696,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=55,
+    candidate_contract_version=56,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
