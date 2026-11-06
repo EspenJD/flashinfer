@@ -19,6 +19,13 @@ from b12x.preparation.tuning import (
 )
 from b12x.gemm._tuning import _codegen_snapshot
 
+from ._fused_tuning import (
+    fused_candidate,
+    fused_equivalence,
+    fused_supported,
+    validate_fused,
+)
+
 MXFP8_PREFILL_MIN_ROWS = 2048
 
 
@@ -71,6 +78,8 @@ class BlockscaledConfig:
     A null dense configuration uses the dense heuristic. ``a16_backend="packed"``
     retains the packed-weight kernel at every row count; ``"auto"`` may expand
     MXFP8 weights for a BF16 GEMM when caller scratch and capacity permit it.
+    ``"fused"`` decodes MXFP8 weight tiles in registers for a 16-128 row BF16
+    MMA (see ``_fused_tuning``).
     """
 
     mode: str
@@ -412,6 +421,9 @@ def _validate_config(query, config, device):
         )
     if query.activation_mode != "auto" and config.mode != query.activation_mode:
         raise ValueError("configuration conflicts with caller activation precision")
+    if config.a16_backend == "fused":
+        validate_fused(query, config, device)
+        return
     if config.a16_backend not in ("auto", "packed") or (
         config.a16_backend != "auto"
         and (config.mode != "a16" or query.recipe != "mxfp8")
@@ -552,8 +564,17 @@ def _tuning_parameters(query, device):
             )
 
     expanded = mxfp8_a16_dequant(query, BlockscaledConfig(mode="a16"))
+    fused = query.activation_mode != "quantized" and fused_supported(query, device)
 
     def eligible(parameters):
+        if parameters["mode"] == "a16" and parameters["a16_backend"] == "fused":
+            return fused_candidate(query, device, parameters)
+        if parameters["mode"] == "a16" and (
+            parameters["tile_m"] == 128
+            or parameters["tile_n"] == 256
+            or parameters["mma_warps"] == 8
+        ):
+            return False
         if (
             expanded
             and parameters["mode"] == "a16"
@@ -593,6 +614,7 @@ def _tuning_parameters(query, device):
     def row_padding(parameters):
         return (
             parameters["mode"] != "a16"
+            or parameters["a16_backend"] == "fused"
             or parameters["tile_m"] <= max(16, query.num_tokens)
             or (
                 query.recipe == "nvfp4"
@@ -634,12 +656,16 @@ def _tuning_parameters(query, device):
             else ("a16", "quantized")
             if query.activation_mode == "auto"
             else (query.activation_mode,),
-            "mma_warps": (2, 4) if query.recipe == "mxfp8" else (None,),
+            "mma_warps": ((2, 4, 8) if fused else (2, 4))
+            if query.recipe == "mxfp8"
+            else (None,),
             "dense_config": dense_configs,
             "fuse_swiglu": (False, True)
             if query.source_activation == "swiglu_bf16"
             else (False,),
-            "a16_backend": ("auto", "packed") if expanded else ("auto",),
+            "a16_backend": ("auto",)
+            + (("packed",) if expanded else ())
+            + (("fused",) if fused else ()),
         },
         predicates=(
             eligible,
@@ -669,6 +695,8 @@ def _equivalence(query, device, config):
             "fuse_swiglu": config.fuse_swiglu,
             "dense_config": None if dense is None else dense.to_dict(),
         }
+    if config.a16_backend == "fused":
+        return fused_equivalence(config)
     if mxfp8_a16_dequant(query, config):
         return {"mode": "a16", "backend": "dequant"}
     n, k, split = effective_a16_config(query, config)
@@ -685,7 +713,7 @@ def _equivalence(query, device, config):
 TUNING = TuningContract(
     component_id="gemm.blockscaled_precision",
     query_schema_version=25,
-    config_schema_version=26,
+    config_schema_version=27,
     query_fields=frozenset(BlockscaledQuery.__dataclass_fields__),
     config_fields=frozenset(BlockscaledConfig.__dataclass_fields__),
     encode_query=lambda query: {
@@ -696,18 +724,20 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=56,
+    candidate_contract_version=57,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
         ),
         Knob(
             name="tile_m",
-            values=(1, 2, 4, 8, 16, 32, 64),
+            values=(1, 2, 4, 8, 16, 32, 64, 128),
             when=FrozenMapping({"mode": "a16"}),
         ),
         Knob(
-            name="tile_n", values=(4, 32, 64, 128), when=FrozenMapping({"mode": "a16"})
+            name="tile_n",
+            values=(4, 32, 64, 128, 256),
+            when=FrozenMapping({"mode": "a16"}),
         ),
         Knob(name="tile_k", values=(64, 128, 256), when=FrozenMapping({"mode": "a16"})),
         Knob(

@@ -1,0 +1,157 @@
+"""Fused MXFP8 A16 GEMM: each weight tile is decoded once per row tile.
+
+The packed warp-MMA kernel converts every MXFP8 weight tile again for each
+16-row M tile. This lowering loads an E4M3 tile and its UE8M0 scales, decodes
+them in registers to the same BF16 values the expansion writes (E4M3 x 2^(e-127)
+rounded once from FP32, exact in BF16), and feeds BF16 mma.sync with 16-128 row
+tiles and FP32 accumulation. Split-K stores FP32 partials that one reduction
+sums in slice order, so results are deterministic. Only the accumulation order
+differs from the other A16 lowerings.
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from ._quantize import _scale_offset
+from ._fused_tuning import fused_stages
+
+FUSED_GROUP_M = 8
+FUSED_REDUCE_BLOCK = 512
+
+
+@triton.jit(do_not_specialize=["M"], do_not_specialize_on_alignment=["M"])
+def _a16_mxfp8_fused(
+    A,
+    W,
+    S,
+    C,
+    P,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    SPLIT: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    split = tl.program_id(1)
+    num_m = tl.cdiv(M, BLOCK_M)
+    num_n: tl.constexpr = N // BLOCK_N
+    per_group = GROUP_M * num_n
+    first_m = pid // per_group * GROUP_M
+    size_m = tl.minimum(num_m - first_m, GROUP_M)
+    pid_m = first_m + (pid % per_group) % size_m
+    pid_n = (pid % per_group) // size_m
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    rk = tl.arange(0, BLOCK_K)
+    G: tl.constexpr = BLOCK_K // 32
+    rg = tl.arange(0, G)
+    KS: tl.constexpr = K // SPLIT
+    k_first = split * KS
+    a_ptrs = A + rm.to(tl.int64)[:, None] * K + (k_first + rk)[None, :]
+    w_ptrs = W + rn.to(tl.int64)[:, None] * K + (k_first + rk)[None, :]
+    rows = rm[:, None] < M
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(k_first, k_first + KS, BLOCK_K):
+        a = tl.load(a_ptrs, mask=rows, other=0.0)
+        w = tl.load(w_ptrs)
+        e = tl.load(S + _scale_offset(rn[:, None], (k0 // 32 + rg)[None, :], K // 32))
+        scale = tl.exp2(e.to(tl.float32) - 127.0)
+        decoded = tl.reshape(w.to(tl.float32), (BLOCK_N, G, 32)) * scale[:, :, None]
+        weight = tl.reshape(decoded, (BLOCK_N, BLOCK_K)).to(tl.bfloat16)
+        acc = tl.dot(a, tl.trans(weight), acc)
+        a_ptrs += BLOCK_K
+        w_ptrs += BLOCK_K
+    if SPLIT == 1:
+        tl.store(C + rm.to(tl.int64)[:, None] * N + rn[None, :], acc.to(tl.bfloat16), mask=rows)
+    else:
+        offsets = (split * M + rm.to(tl.int64))[:, None] * N + rn[None, :]
+        tl.store(P + offsets, acc, mask=rows)
+
+
+@triton.jit(do_not_specialize=["M"], do_not_specialize_on_alignment=["M"])
+def _sum_split_partials(P, C, M, N: tl.constexpr, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < N
+    acc = tl.load(P + row * N + cols, mask, 0.0)
+    for part in tl.static_range(1, SPLIT):
+        acc += tl.load(P + (part * M + row) * N + cols, mask, 0.0)
+    tl.store(C + row * N + cols, acc.to(tl.bfloat16), mask)
+
+
+def fused_grid(config, m, n):
+    return (triton.cdiv(m, config.tile_m) * (n // config.tile_n), config.split_k, 1)
+
+
+def compile_fused(query, config):
+    """Warm the fused GEMM (and its split reduction) for this plan's shape."""
+    n, k = query.out_features, query.padded_in_features
+    programs = {
+        "fused": _a16_mxfp8_fused.warmup(
+            torch.bfloat16,
+            torch.float8_e4m3fn,
+            torch.uint8,
+            torch.bfloat16,
+            torch.float32,
+            query.num_tokens,
+            N=n,
+            K=k,
+            BLOCK_M=config.tile_m,
+            BLOCK_N=config.tile_n,
+            BLOCK_K=config.tile_k,
+            GROUP_M=FUSED_GROUP_M,
+            SPLIT=config.split_k,
+            num_warps=config.mma_warps,
+            num_stages=fused_stages(config),
+            grid=fused_grid(config, query.num_tokens, n),
+        )
+    }
+    if config.split_k > 1:
+        programs["fused_reduce"] = _sum_split_partials.warmup(
+            torch.float32,
+            torch.bfloat16,
+            query.num_tokens,
+            N=n,
+            SPLIT=config.split_k,
+            BLOCK=FUSED_REDUCE_BLOCK,
+            num_warps=4,
+            num_stages=1,
+            grid=(query.num_tokens, triton.cdiv(n, FUSED_REDUCE_BLOCK), 1),
+        )
+    return programs
+
+
+def run_fused(programs, config, source, values, scale_bytes, out, workspace, m):
+    n, k = out.shape[-1], source.shape[-1]
+    partials = (
+        workspace[: config.split_k * m * n * 4].view(torch.float32)
+        if config.split_k > 1
+        else out
+    )
+    programs["fused"][fused_grid(config, m, n)](
+        source,
+        values,
+        scale_bytes,
+        out,
+        partials,
+        m,
+        n,
+        k,
+        config.tile_m,
+        config.tile_n,
+        config.tile_k,
+        FUSED_GROUP_M,
+        config.split_k,
+    )
+    if config.split_k > 1:
+        programs["fused_reduce"][(m, triton.cdiv(n, FUSED_REDUCE_BLOCK), 1)](
+            partials, out, m, n, config.split_k, FUSED_REDUCE_BLOCK
+        )
+    return out

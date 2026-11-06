@@ -137,6 +137,10 @@ def compile_packed(
                 runtime_int64s=1,
             )
         if config.mode == "a16":
+            if config.a16_backend == "fused":
+                from ._fused import compile_fused
+
+                return compile_fused(query, config)
             if config.tile_n == 4:
                 from ._iq2_xs_gemv import compile_gemv
 
@@ -309,6 +313,10 @@ def _workspace_bytes(query, config, device=None):
 
 
 def _projection_workspace_bytes(query, config, device):
+    if config.mode == "a16" and config.a16_backend == "fused":
+        from ._fused_tuning import fused_workspace_bytes
+
+        return fused_workspace_bytes(query, config)
     if config.mode == "a16":
         slices = effective_a16_config(query, config)[2]
         partials = (
@@ -563,6 +571,12 @@ class _PackedExecutionState:
                 )
                 source = activated
                 workspace = workspace[activation_bytes:]
+            if config.mode == "a16" and config.a16_backend == "fused":
+                from ._fused import run_fused
+
+                return run_fused(
+                    self.programs, config, source, values, scale_bytes, out, workspace, m
+                )
             if (
                 config.mode == "a16"
                 and "dequant" in self.programs
