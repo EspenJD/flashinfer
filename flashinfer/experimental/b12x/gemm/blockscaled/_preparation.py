@@ -32,6 +32,7 @@ from ._tuning import (
     effective_a16_config,
     functional_mxfp8_quantization,
     mxfp8_a16_dequant,
+    mxfp8_a16_dequant_slice_rows,
     quantized_expected_m,
     quantized_query,
 )
@@ -196,9 +197,14 @@ def compile_packed(
                     torch.float8_e4m3fn,
                     torch.uint8,
                     torch.bfloat16,
+                    0,
                     K=k,
                     BLOCK_K=DEQUANT_BLOCK_K,
-                    grid=(query.out_features, triton.cdiv(k, DEQUANT_BLOCK_K), 1),
+                    grid=(
+                        mxfp8_a16_dequant_slice_rows(query),
+                        triton.cdiv(k, DEQUANT_BLOCK_K),
+                        1,
+                    ),
                     num_warps=4,
                     num_stages=1,
                     enable_fp_fusion=False,
@@ -309,7 +315,10 @@ def _projection_workspace_bytes(query, config, device):
             slices * query.num_tokens * query.out_features * 4 if slices > 1 else 0
         )
         if mxfp8_a16_dequant(query, config):
-            return max(partials, query.out_features * query.padded_in_features * 2)
+            return max(
+                partials,
+                mxfp8_a16_dequant_slice_rows(query) * query.padded_in_features * 2,
+            )
         return partials
     if functional_mxfp8_quantization(query, config):
         if not query.codegen["split_k_atomic"] or not query.allow_bf16_atomic_reduction:
@@ -562,19 +571,22 @@ class _PackedExecutionState:
                 from ._dequant import DEQUANT_BLOCK_K
 
                 k = q.padded_in_features
-                weight = (
-                    workspace[: q.out_features * k * 2]
+                slice_rows = mxfp8_a16_dequant_slice_rows(q)
+                scratch = (
+                    workspace[: slice_rows * k * 2]
                     .view(torch.bfloat16)
-                    .view(q.out_features, k)
+                    .view(slice_rows, k)
                 )
-                self.programs["dequant"][
-                    (q.out_features, triton.cdiv(k, DEQUANT_BLOCK_K), 1)
-                ](values, scale_bytes, weight, k, DEQUANT_BLOCK_K)
-                torch.mm(
-                    source.view(m, q.in_features),
-                    weight.t(),
-                    out=out.view(m, q.out_features),
-                )
+                lhs, result = source.view(m, q.in_features), out.view(m, q.out_features)
+                # Each slice's GEMM writes its own output columns (ldc = N) and
+                # finishes reading the scratch before the next slice expands into it.
+                for first in range(0, q.out_features, slice_rows):
+                    rows = min(slice_rows, q.out_features - first)
+                    weight = scratch[:rows]
+                    self.programs["dequant"][
+                        (rows, triton.cdiv(k, DEQUANT_BLOCK_K), 1)
+                    ](values, scale_bytes, weight, first, k, DEQUANT_BLOCK_K)
+                    torch.mm(lhs, weight.t(), out=result[:, first : first + rows])
                 return out
             if config.mode == "a16":
                 import cutlass

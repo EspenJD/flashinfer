@@ -331,21 +331,40 @@ def _a16_default_config(query, device):
 # caps it near 150 TFLOPS on SM120 (BF16 GEMM ~420). From this many rows a prepared
 # A16 call expands the weight into caller scratch once and runs a BF16 GEMM instead.
 MXFP8_A16_DEQUANT_MIN_ROWS = 128
-# The expanded weight lives in shared caller scratch; larger weights (e.g. an
-# A16 MXFP8 LM head) keep the warp-MMA lowering instead of reserving it.
-MXFP8_A16_DEQUANT_MAX_BYTES = 256 << 20
+# The expanded weight lives in shared caller scratch, at most this many bytes at a
+# time: a larger weight (e.g. Ripple's 81920x5120 gate_up, 839 MB in BF16) expands in
+# balanced N slices, each followed by its own BF16 GEMM into those output columns, so
+# every output element still comes from one full-K product and scratch stays bounded.
+MXFP8_A16_DEQUANT_SLICE_BYTES = 256 << 20
+
+
+def mxfp8_a16_dequant_slice_rows(query):
+    """Weight rows (output features) expanded per slice, or 0 when none fit.
+
+    The fewest slices under the caller's workspace limit and
+    MXFP8_A16_DEQUANT_SLICE_BYTES, balanced and 128-row aligned so each slice's
+    output columns and scale tiles start on aligned boundaries.
+    """
+    n, k = query.out_features, query.padded_in_features
+    limit = MXFP8_A16_DEQUANT_SLICE_BYTES
+    if query.workspace_nbytes is not None:
+        limit = min(limit, query.workspace_nbytes)
+    if n * k * 2 <= limit:
+        return n
+    most = limit // (2 * k) // 128 * 128
+    if most <= 0:
+        return 0
+    slices = -(-n // most)
+    return -(-(-(-n // slices)) // 128) * 128
 
 
 def mxfp8_a16_dequant(query, config):
     """Whether an A16 MXFP8 plan carries the expanded-weight lowering.
 
     It needs the caller-provided workspace (a plan-owned copy per layer would
-    duplicate the weight in BF16), an unpadded K and a BF16 weight that fits both
-    the caller's workspace limit and MXFP8_A16_DEQUANT_MAX_BYTES.
+    duplicate the weight in BF16), an unpadded K and room for at least one
+    128-row BF16 weight slice under the caller's workspace limit.
     """
-    limit = MXFP8_A16_DEQUANT_MAX_BYTES
-    if query.workspace_nbytes is not None:
-        limit = min(limit, query.workspace_nbytes)
     return (
         query.recipe == "mxfp8"
         and config.mode == "a16"
@@ -353,7 +372,7 @@ def mxfp8_a16_dequant(query, config):
         and query.workspace_form == "provided"
         and query.num_tokens >= MXFP8_A16_DEQUANT_MIN_ROWS
         and query.in_features == query.padded_in_features
-        and query.out_features * query.padded_in_features * 2 <= limit
+        and mxfp8_a16_dequant_slice_rows(query) > 0
     )
 
 
