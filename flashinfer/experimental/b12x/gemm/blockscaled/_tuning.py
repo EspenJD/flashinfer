@@ -352,31 +352,44 @@ MXFP8_A16_DEQUANT_MIN_ROWS = 128
 # many rows the packed kernel can still win: preparation races both lowerings there
 # and keeps only the expansion from here on (measured crossover on SM120, 2026-11-06).
 MXFP8_A16_DEQUANT_RACE_ROWS = 1024
-# The expanded weight lives in shared caller scratch, at most this many bytes at a
-# time: a larger weight (e.g. Ripple's 81920x5120 gate_up, 839 MB in BF16) expands in
-# balanced N slices, each followed by its own BF16 GEMM into those output columns, so
-# every output element still comes from one full-K product and scratch stays bounded.
-MXFP8_A16_DEQUANT_SLICE_BYTES = 256 << 20
+# The expanded weight lives in shared caller scratch, at most this many bytes in all: a
+# larger weight (e.g. Ripple's 81920x5120 gate_up, 839 MB in BF16) expands in balanced N
+# slices, each followed by its own BF16 GEMM into those output columns, so every output
+# element still comes from one full-K product and scratch stays bounded.
+MXFP8_A16_DEQUANT_SCRATCH_BYTES = 256 << 20
+# A weight that needs more than one slice alternates between this many equal buffers:
+# the next slice expands on a side stream while the current one multiplies. The
+# expansion is bandwidth-bound and the GEMM compute- (and on a 300 W card power-) bound,
+# so the two overlap; with one buffer every expansion sat on the critical path.
+MXFP8_A16_DEQUANT_BUFFERS = 2
+
+
+def mxfp8_a16_dequant_layout(query):
+    """``(rows, buffers)``: weight rows (output features) per slice and slice buffers.
+
+    One buffer holds the whole weight when it fits a buffer's share of the scratch
+    limit (the caller's workspace limit and MXFP8_A16_DEQUANT_SCRATCH_BYTES); a larger
+    weight takes the fewest slices under that share, balanced and 128-row aligned so each
+    slice's output columns and scale tiles start on aligned boundaries, in
+    MXFP8_A16_DEQUANT_BUFFERS buffers. ``(0, 0)`` when not even 128 rows fit.
+    """
+    n, k = query.out_features, query.padded_in_features
+    limit = MXFP8_A16_DEQUANT_SCRATCH_BYTES
+    if query.workspace_nbytes is not None:
+        limit = min(limit, query.workspace_nbytes)
+    share = limit // MXFP8_A16_DEQUANT_BUFFERS
+    if n * k * 2 <= share:
+        return n, 1
+    most = share // (2 * k) // 128 * 128
+    if most <= 0:
+        return 0, 0
+    slices = -(-n // most)
+    return -(-(-(-n // slices)) // 128) * 128, MXFP8_A16_DEQUANT_BUFFERS
 
 
 def mxfp8_a16_dequant_slice_rows(query):
-    """Weight rows (output features) expanded per slice, or 0 when none fit.
-
-    The fewest slices under the caller's workspace limit and
-    MXFP8_A16_DEQUANT_SLICE_BYTES, balanced and 128-row aligned so each slice's
-    output columns and scale tiles start on aligned boundaries.
-    """
-    n, k = query.out_features, query.padded_in_features
-    limit = MXFP8_A16_DEQUANT_SLICE_BYTES
-    if query.workspace_nbytes is not None:
-        limit = min(limit, query.workspace_nbytes)
-    if n * k * 2 <= limit:
-        return n
-    most = limit // (2 * k) // 128 * 128
-    if most <= 0:
-        return 0
-    slices = -(-n // most)
-    return -(-(-(-n // slices)) // 128) * 128
+    """Weight rows expanded per slice, or 0 when none fit (see mxfp8_a16_dequant_layout)."""
+    return mxfp8_a16_dequant_layout(query)[0]
 
 
 def mxfp8_a16_dequant(query, config):
@@ -741,7 +754,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=61,
+    candidate_contract_version=1062,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

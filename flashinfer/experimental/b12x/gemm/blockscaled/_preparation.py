@@ -33,6 +33,7 @@ from ._tuning import (
     effective_a16_config,
     functional_mxfp8_quantization,
     mxfp8_a16_dequant,
+    mxfp8_a16_dequant_layout,
     mxfp8_a16_dequant_slice_rows,
     quantized_expected_m,
     quantized_query,
@@ -330,10 +331,8 @@ def _projection_workspace_bytes(query, config, device):
             slices * query.num_tokens * query.out_features * 4 if slices > 1 else 0
         )
         if mxfp8_a16_dequant(query, config):
-            return max(
-                partials,
-                mxfp8_a16_dequant_slice_rows(query) * query.padded_in_features * 2,
-            )
+            rows, buffers = mxfp8_a16_dequant_layout(query)
+            return max(partials, buffers * rows * query.padded_in_features * 2)
         return partials
     if functional_mxfp8_quantization(query, config):
         if not query.codegen["split_k_atomic"] or not query.allow_bf16_atomic_reduction:
@@ -598,22 +597,25 @@ class _PackedExecutionState:
                 from ._dequant import DEQUANT_BLOCK_K
 
                 k = q.padded_in_features
-                slice_rows = mxfp8_a16_dequant_slice_rows(q)
+                slice_rows, buffers = mxfp8_a16_dequant_layout(q)
                 scratch = (
-                    workspace[: slice_rows * k * 2]
+                    workspace[: buffers * slice_rows * k * 2]
                     .view(torch.bfloat16)
-                    .view(slice_rows, k)
+                    .view(buffers, slice_rows, k)
                 )
                 lhs, result = source.view(m, q.in_features), out.view(m, q.out_features)
-                # Each slice's GEMM writes its own output columns (ldc = N) and
-                # finishes reading the scratch before the next slice expands into it.
-                for first in range(0, q.out_features, slice_rows):
-                    rows = min(slice_rows, q.out_features - first)
-                    weight = scratch[:rows]
-                    self.programs["dequant"][
-                        (rows, triton.cdiv(k, DEQUANT_BLOCK_K), 1)
-                    ](values, scale_bytes, weight, first, k, DEQUANT_BLOCK_K)
-                    torch.mm(lhs, weight.t(), out=result[:, first : first + rows])
+                expand = self.programs["dequant"]
+                grid_k = triton.cdiv(k, DEQUANT_BLOCK_K)
+                _expand_and_multiply(
+                    lambda first, rows, weight: expand[(rows, grid_k, 1)](
+                        values, scale_bytes, weight, first, k, DEQUANT_BLOCK_K
+                    ),
+                    lhs,
+                    result,
+                    scratch,
+                    slice_rows,
+                    self.device,
+                )
                 return out
             if config.mode == "a16":
                 import cutlass
@@ -1727,3 +1729,63 @@ def query_from_call(
         expected_m=a.shape[0] if expected_m is None else expected_m,
         alpha_mode="unit" if alpha is None else "tensor",
     )
+
+
+_EXPANSION_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _expansion_stream(device: torch.device) -> torch.cuda.Stream:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _EXPANSION_STREAMS.get(index)
+    if stream is None:
+        stream = _EXPANSION_STREAMS[index] = torch.cuda.Stream(device=index)
+    return stream
+
+
+def _expand_and_multiply(expand, lhs, result, scratch, slice_rows, device):
+    """Run ``result[:, slice] = lhs @ expand(slice).T`` over every N slice of the weight.
+
+    Each slice's GEMM writes its own output columns (ldc = N). With one buffer each
+    expansion waits for the previous GEMM to finish reading the scratch. With several,
+    slice ``i + 1`` expands on a side stream into the next buffer while slice ``i``
+    multiplies on the caller's stream; a buffer is reused only after the GEMM that read
+    it completes. Every GEMM sees the same expanded values and shapes either way, so the
+    result is bit-identical to the serial order. Graph capture records the fork and join.
+    """
+    n = result.shape[1]
+    firsts = range(0, n, slice_rows)
+    buffers = scratch.shape[0]
+    if buffers == 1 or len(firsts) == 1:
+        for first in firsts:
+            rows = min(slice_rows, n - first)
+            weight = scratch[0, :rows]
+            expand(first, rows, weight)
+            torch.mm(lhs, weight.t(), out=result[:, first : first + rows])
+        return
+    main = torch.cuda.current_stream(device)
+    side = _expansion_stream(device)
+    ready = [torch.cuda.Event() for _ in firsts]
+    done = [torch.cuda.Event() for _ in firsts]
+
+    def issue(index):
+        first = firsts[index]
+        if index >= buffers:
+            side.wait_event(done[index - buffers])
+        with torch.cuda.stream(side):
+            expand(first, min(slice_rows, n - first), scratch[index % buffers, : min(slice_rows, n - first)])
+            ready[index].record(side)
+
+    # The side stream starts after everything the caller queued (the source rows and any
+    # earlier reader of the scratch).
+    side.wait_stream(main)
+    issue(0)
+    for index, first in enumerate(firsts):
+        if index + 1 < len(firsts):
+            issue(index + 1)
+        rows = min(slice_rows, n - first)
+        main.wait_event(ready[index])
+        torch.mm(lhs, scratch[index % buffers, :rows].t(), out=result[:, first : first + rows])
+        done[index].record(main)
+    # Rejoin: the caller's next work on the scratch and the side stream's next fork
+    # are ordered after every expansion.
+    main.wait_stream(side)
