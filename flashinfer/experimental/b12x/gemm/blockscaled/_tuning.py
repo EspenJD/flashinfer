@@ -355,8 +355,11 @@ MXFP8_A16_DEQUANT_RACE_ROWS = 1024
 # The expanded weight lives in shared caller scratch, at most this many bytes in all: a
 # larger weight (e.g. Ripple's 81920x5120 gate_up, 839 MB in BF16) expands in balanced N
 # slices, each followed by its own BF16 GEMM into those output columns, so every output
-# element still comes from one full-K product and scratch stays bounded.
-MXFP8_A16_DEQUANT_SCRATCH_BYTES = 256 << 20
+# element still comes from one full-K product and scratch stays bounded. Each buffer
+# gets 256 MB: halving the slices to fit two buffers in 256 MB made every GEMM narrower
+# and lost more than the overlap won (Ripple gate_up at 2048 rows on a 300 W SM120:
+# 7.2 ms sliced, 6.9 ms overlapped at 256 MB per buffer, 8.2 ms at 128 MB per buffer).
+MXFP8_A16_DEQUANT_SCRATCH_BYTES = 512 << 20
 # A weight that needs more than one slice alternates between this many equal buffers:
 # the next slice expands on a side stream while the current one multiplies. The
 # expansion is bandwidth-bound and the GEMM compute- (and on a 300 W card power-) bound,
