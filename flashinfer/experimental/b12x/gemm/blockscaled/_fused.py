@@ -7,6 +7,14 @@ rounded once from FP32, exact in BF16), and feeds BF16 mma.sync with 16-128 row
 tiles and FP32 accumulation. Split-K stores FP32 partials that one reduction
 sums in slice order, so results are deterministic. Only the accumulation order
 differs from the other A16 lowerings.
+
+Decode takes two instructions per weight pair on SM120/SM121 (``_decode_tile``):
+``cvt.rn.bf16x2.e4m3x2`` (exact: every E4M3 value is a BF16 normal) and an IEEE
+``mul.rn.bf16x2`` by the BF16 power of two ``e << 7``. Both round the exact
+product once, as the FP32 multiply and ``cvt.rn.bf16x2.f32`` they replace did, so
+the decoded weights are bit-identical for all 256 x 256 code/exponent pairs
+(e = 0 gives zero in both: ``ex2.approx.ftz`` flushes 2^-127). That is 2.5x fewer
+instructions per weight, which counts when decode runs at the power cap.
 """
 
 from __future__ import annotations
@@ -21,6 +29,30 @@ from ._fused_tuning import fused_stages
 FUSED_GROUP_M = 8
 FUSED_REDUCE_BLOCK = 512
 
+
+@triton.jit
+def _decode_tile(w, e, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, G: tl.constexpr):
+    """E4M3 [BLOCK_N, BLOCK_K] with UE8M0 [BLOCK_N, G] scales -> the exact BF16 weights."""
+    # 2^(e-127) as BF16 is e << 7 (e = 0 encodes +0, matching the flushed FP32 exp2).
+    scale = (e.to(tl.uint16) << 7).to(tl.bfloat16, bitcast=True)
+    scale = tl.reshape(tl.broadcast_to(scale[:, :, None], (BLOCK_N, G, 32)), (BLOCK_N, BLOCK_K))
+    return tl.inline_asm_elementwise(
+        """
+        {
+        .reg .b16 lo, hi;
+        mov.b32 {lo, hi}, $2;
+        cvt.rn.bf16x2.e4m3x2 $0, lo;
+        cvt.rn.bf16x2.e4m3x2 $1, hi;
+        mul.rn.bf16x2 $0, $0, $3;
+        mul.rn.bf16x2 $1, $1, $4;
+        }
+        """,
+        "=r,=r,r,r,r",
+        [w.to(tl.uint8, bitcast=True), scale],
+        dtype=tl.bfloat16,
+        is_pure=True,
+        pack=4,
+    )
 
 @triton.jit(do_not_specialize=["M"], do_not_specialize_on_alignment=["M"])
 def _a16_mxfp8_fused(
@@ -62,9 +94,7 @@ def _a16_mxfp8_fused(
         a = tl.load(a_ptrs, mask=rows, other=0.0)
         w = tl.load(w_ptrs)
         e = tl.load(S + _scale_offset(rn[:, None], (k0 // 32 + rg)[None, :], K // 32))
-        scale = tl.exp2(e.to(tl.float32) - 127.0)
-        decoded = tl.reshape(w.to(tl.float32), (BLOCK_N, G, 32)) * scale[:, :, None]
-        weight = tl.reshape(decoded, (BLOCK_N, BLOCK_K)).to(tl.bfloat16)
+        weight = _decode_tile(w, e, BLOCK_N, BLOCK_K, G)
         acc = tl.dot(a, tl.trans(weight), acc)
         a_ptrs += BLOCK_K
         w_ptrs += BLOCK_K
