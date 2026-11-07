@@ -23,6 +23,7 @@ from b12x._lib.utils.device import current_cuda_stream, cuda_stream_to_int
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import _CompositePlan
+from b12x.preparation._pins import pinned_override
 from ._tuning import (
     MXFP8_PREFILL_MIN_ROWS as _MXFP8_PREFILL_MIN_ROWS,
     MXFP8_A16_DEQUANT_MIN_ROWS,
@@ -888,6 +889,9 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             lut,
         )
 
+    if override is None:
+        # Replays a recorded selection (B12X_SELECTION_PINS) instead of racing.
+        override = pinned_override(TUNING, query)
     return Plan(
         contract=TUNING,
         query=query,
