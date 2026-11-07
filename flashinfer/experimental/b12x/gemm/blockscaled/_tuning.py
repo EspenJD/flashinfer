@@ -370,9 +370,11 @@ MXFP8_A16_DEQUANT_BUFFERS = 2
 def mxfp8_a16_dequant_layout(query):
     """``(rows, buffers)``: weight rows (output features) per slice and slice buffers.
 
-    One buffer holds the whole weight when it fits a buffer's share of the scratch
-    limit (the caller's workspace limit and MXFP8_A16_DEQUANT_SCRATCH_BYTES); a larger
-    weight takes the fewest slices under that share, balanced and 128-row aligned so each
+    One buffer holds the whole weight when it fits the scratch limit (the caller's
+    workspace limit and MXFP8_A16_DEQUANT_SCRATCH_BYTES): one full-width GEMM beats
+    overlapped narrow slices (Ripple's 5120x40960 down projection at 2048 rows: 4.2 ms
+    whole, 5.0 ms as two overlapped 2560-row slices). A larger weight takes the fewest
+    slices under one buffer's share of the limit, balanced and 128-row aligned so each
     slice's output columns and scale tiles start on aligned boundaries, in
     MXFP8_A16_DEQUANT_BUFFERS buffers. ``(0, 0)`` when not even 128 rows fit.
     """
@@ -380,9 +382,9 @@ def mxfp8_a16_dequant_layout(query):
     limit = MXFP8_A16_DEQUANT_SCRATCH_BYTES
     if query.workspace_nbytes is not None:
         limit = min(limit, query.workspace_nbytes)
-    share = limit // MXFP8_A16_DEQUANT_BUFFERS
-    if n * k * 2 <= share:
+    if n * k * 2 <= limit:
         return n, 1
+    share = limit // MXFP8_A16_DEQUANT_BUFFERS
     most = share // (2 * k) // 128 * 128
     if most <= 0:
         return 0, 0
