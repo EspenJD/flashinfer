@@ -142,6 +142,10 @@ def compile_packed(
                 from ._fused import compile_fused
 
                 return compile_fused(query, config)
+            if config.a16_backend == "swap":
+                from ._swap import compile_swap
+
+                return compile_swap(query, config, ordinal, sm_count)
             if config.tile_n == 4:
                 from ._iq2_xs_gemv import compile_gemv
 
@@ -316,7 +320,7 @@ def _workspace_bytes(query, config, device=None):
 
 
 def _projection_workspace_bytes(query, config, device):
-    if config.mode == "a16" and config.a16_backend == "fused":
+    if config.mode == "a16" and config.a16_backend in ("fused", "swap"):
         from ._fused_tuning import fused_workspace_bytes
 
         return fused_workspace_bytes(query, config)
@@ -578,6 +582,12 @@ class _PackedExecutionState:
                 from ._fused import run_fused
 
                 return run_fused(
+                    self.programs, config, source, values, scale_bytes, out, workspace, m
+                )
+            if config.mode == "a16" and config.a16_backend == "swap":
+                from ._swap import run_swap
+
+                return run_swap(
                     self.programs, config, source, values, scale_bytes, out, workspace, m
                 )
             if (

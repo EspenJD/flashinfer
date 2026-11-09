@@ -25,6 +25,12 @@ from ._fused_tuning import (
     fused_supported,
     validate_fused,
 )
+from ._swap_tuning import (
+    swap_candidate,
+    swap_equivalence,
+    swap_supported,
+    validate_swap,
+)
 
 MXFP8_PREFILL_MIN_ROWS = 2048
 
@@ -79,7 +85,9 @@ class BlockscaledConfig:
     retains the packed-weight kernel at every row count; ``"auto"`` may expand
     MXFP8 weights for a BF16 GEMM when caller scratch and capacity permit it.
     ``"fused"`` decodes MXFP8 weight tiles in registers for a 16-128 row BF16
-    MMA (see ``_fused_tuning``).
+    MMA (see ``_fused_tuning``). ``"swap"`` gives the fused bits at the same
+    split-K for up to 64 rows with the weights as the MMA's left operand
+    (see ``_swap_tuning``).
     """
 
     mode: str
@@ -424,6 +432,9 @@ def _validate_config(query, config, device):
     if config.a16_backend == "fused":
         validate_fused(query, config, device)
         return
+    if config.a16_backend == "swap":
+        validate_swap(query, config, device)
+        return
     if config.a16_backend not in ("auto", "packed") or (
         config.a16_backend != "auto"
         and (config.mode != "a16" or query.recipe != "mxfp8")
@@ -565,10 +576,13 @@ def _tuning_parameters(query, device):
 
     expanded = mxfp8_a16_dequant(query, BlockscaledConfig(mode="a16"))
     fused = query.activation_mode != "quantized" and fused_supported(query, device)
+    swap = query.activation_mode != "quantized" and swap_supported(query, device)
 
     def eligible(parameters):
         if parameters["mode"] == "a16" and parameters["a16_backend"] == "fused":
             return fused_candidate(query, device, parameters)
+        if parameters["mode"] == "a16" and parameters["a16_backend"] == "swap":
+            return swap_candidate(query, device, parameters)
         if parameters["mode"] == "a16" and (
             parameters["tile_m"] == 128
             or parameters["tile_n"] == 256
@@ -614,7 +628,7 @@ def _tuning_parameters(query, device):
     def row_padding(parameters):
         return (
             parameters["mode"] != "a16"
-            or parameters["a16_backend"] == "fused"
+            or parameters["a16_backend"] in ("fused", "swap")
             or parameters["tile_m"] <= max(16, query.num_tokens)
             or (
                 query.recipe == "nvfp4"
@@ -665,7 +679,8 @@ def _tuning_parameters(query, device):
             else (False,),
             "a16_backend": ("auto",)
             + (("packed",) if expanded else ())
-            + (("fused",) if fused else ()),
+            + (("fused",) if fused else ())
+            + (("swap",) if swap else ()),
         },
         predicates=(
             eligible,
@@ -697,6 +712,8 @@ def _equivalence(query, device, config):
         }
     if config.a16_backend == "fused":
         return fused_equivalence(config)
+    if config.a16_backend == "swap":
+        return swap_equivalence(config)
     if mxfp8_a16_dequant(query, config):
         return {"mode": "a16", "backend": "dequant"}
     n, k, split = effective_a16_config(query, config)
@@ -724,7 +741,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=58,
+    candidate_contract_version=59,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
