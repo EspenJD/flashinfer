@@ -81,15 +81,15 @@ def _unpack(result, count, loc, ip):
 
 
 @dsl_user_op
-def _a_fragments(base: Int32, offset: int, row_step: int, scale_lo: Uint32, scale_hi: Uint32,
-                 *, loc=None, ip=None):
+def _a_fragments(base_lo: Int32, base_hi: Int32, offset: int, row_step: int, scale_lo: Uint32,
+                 scale_hi: Uint32, *, loc=None, ip=None):
     """The A operands of both MMAs of one 32-K block, decoded from the raw E4M3 tile.
 
-    ``base`` addresses (row L, byte 4t) of the stage; ``offset`` selects the row block
-    and the 32-K block, ``row_step`` the fragment row g + 8. Word ``(row, 4t..4t+3)``
-    splits into its low pair (first MMA) and high pair (second MMA); registers per MMA:
-    0 = (row g, K 4t + pair), 1 = (row g+8, same), 2 = (row g, K 16 + 4t + pair),
-    3 = (row g+8, same).
+    ``base_lo`` / ``base_hi`` address (row L, K byte 4t) and (row L, 16 + 4t) of the 32-K
+    block (two 16-byte chunks, swizzled apart); ``offset`` selects the row block,
+    ``row_step`` the fragment row g + 8. Word ``(row, 4t..4t+3)`` splits into its low
+    pair (first MMA) and high pair (second MMA); registers per MMA: 0 = (row g, K 4t +
+    pair), 1 = (row g+8, same), 2 = (row g, K 16 + 4t + pair), 3 = (row g+8, same).
     """
     o0, o1 = offset, offset + row_step
     text = f"""{{
@@ -97,8 +97,8 @@ def _a_fragments(base: Int32, offset: int, row_step: int, scale_lo: Uint32, scal
     .reg .b16 l0, h0, l1, h1, l2, h2, l3, h3;
     ld.shared.u32 w0, [$8+{o0}];
     ld.shared.u32 w1, [$8+{o1}];
-    ld.shared.u32 w2, [$8+{o0 + 16}];
-    ld.shared.u32 w3, [$8+{o1 + 16}];
+    ld.shared.u32 w2, [$9+{o0}];
+    ld.shared.u32 w3, [$9+{o1}];
     mov.b32 {{l0, h0}}, w0;
     mov.b32 {{l1, h1}}, w1;
     mov.b32 {{l2, h2}}, w2;
@@ -111,24 +111,25 @@ def _a_fragments(base: Int32, offset: int, row_step: int, scale_lo: Uint32, scal
     cvt.rn.bf16x2.e4m3x2 $5, h1;
     cvt.rn.bf16x2.e4m3x2 $6, h2;
     cvt.rn.bf16x2.e4m3x2 $7, h3;
-    mul.rn.bf16x2 $0, $0, $9;
-    mul.rn.bf16x2 $1, $1, $10;
-    mul.rn.bf16x2 $2, $2, $9;
-    mul.rn.bf16x2 $3, $3, $10;
-    mul.rn.bf16x2 $4, $4, $9;
-    mul.rn.bf16x2 $5, $5, $10;
-    mul.rn.bf16x2 $6, $6, $9;
-    mul.rn.bf16x2 $7, $7, $10;
+    mul.rn.bf16x2 $0, $0, $10;
+    mul.rn.bf16x2 $1, $1, $11;
+    mul.rn.bf16x2 $2, $2, $10;
+    mul.rn.bf16x2 $3, $3, $11;
+    mul.rn.bf16x2 $4, $4, $10;
+    mul.rn.bf16x2 $5, $5, $11;
+    mul.rn.bf16x2 $6, $6, $10;
+    mul.rn.bf16x2 $7, $7, $11;
     }}"""
     result = _asm(
         [T.i32()] * 8,
         [
-            Int32(base).ir_value(loc=loc, ip=ip),
+            Int32(base_lo).ir_value(loc=loc, ip=ip),
+            Int32(base_hi).ir_value(loc=loc, ip=ip),
             Uint32(scale_lo).ir_value(loc=loc, ip=ip),
             Uint32(scale_hi).ir_value(loc=loc, ip=ip),
         ],
         text,
-        "=&r,=&r,=&r,=&r,=&r,=&r,=&r,=&r,r,r,r",
+        "=&r,=&r,=&r,=&r,=&r,=&r,=&r,=&r,r,r,r,r",
         True,
         loc,
         ip,
@@ -214,13 +215,12 @@ def _flat(pointer: cute.Pointer):
 class SwapA16Gemm:
     """Persistent warp-specialized swapped MXFP8 A16 GEMM for one (N, K, split, row tile)."""
 
-    def __init__(self, n, k, split, warps, tile_k, n_tiles, stages, ctas, pdl=False):
+    def __init__(self, n, k, split, warps, tile_k, n_tiles, stages, ctas):
         if warps not in SWAP_WARPS or tile_k not in SWAP_TILE_K:
-            raise ValueError("swap A16: warps 4/8, tile_k 64/128")
+            raise ValueError("swap A16: warps 4/8, tile_k 64/128/256")
         self.n, self.k, self.split = int(n), int(k), int(split)
         self.warps, self.bk, self.nt = int(warps), int(tile_k), int(n_tiles)
         self.stages, self.ctas = int(stages), int(ctas)
-        self.pdl = bool(pdl)
         self.bn = 32 * self.warps
         self.ks = self.k // self.split
         if self.n % self.bn or self.ks % max(128, self.bk) or not 1 <= self.nt <= SWAP_ROWS // 8:
@@ -230,8 +230,10 @@ class SwapA16Gemm:
         self.units = self.nb * self.split
         self.sc = max(1, 128 // self.bk)  # K steps per UE8M0 128x4 scale block (at least one)
         self.kb = max(1, self.bk // 128)  # scale blocks per K step and 128-row block
-        self.wp = self.bk + 16  # raw weight row pitch: conflict-free u32 fragment reads
-        self.xp = 2 * self.bk + 32  # activation row pitch: conflict-free v2 fragment reads
+        # Unpadded rows; 16-byte chunk c of weight row r sits at chunk c ^ wsw(r), of token row
+        # m at c ^ 2 (m % 4), so the u32 weight and v2 activation fragment loads are conflict-free.
+        self.wp = self.bk
+        self.xp = 2 * self.bk
         self.w_bytes = self.bn * self.wp
         self.x_bytes = 8 * self.nt * self.xp
         self.s_bytes = (self.bn // 128) * self.kb * 512
@@ -240,6 +242,20 @@ class SwapA16Gemm:
 
     def smem_bytes(self):
         return self.stages * self.stage_bytes + 16 * self.stages
+
+    def _wsw(self, row):
+        """Chunk swizzle of weight row ``row``: 8 rows at one column hit 8 distinct 4-bank groups."""
+        if self.bk >= 128:
+            return row % Int32(8)
+        return (row // Int32(2)) % Int32(4)  # 64-byte rows: two rows share a 128-byte bank window
+
+    def _w_variants(self):
+        """Distinct weight swizzles among one lane's copies (they step 32 / chunks rows)."""
+        return max(1, 8 // (32 // (self.bk // 16))) if self.bk >= 128 else 1
+
+    def _x_variants(self):
+        """Distinct activation swizzles among one lane's copies (they step 32 / chunks tokens)."""
+        return max(1, 4 // (32 // (self.bk // 8)))
 
     def _storage(self):
         class SharedStorage:
@@ -269,7 +285,6 @@ class SwapA16Gemm:
             block=(self.threads, 1, 1),
             min_blocks_per_mp=1,
             stream=stream,
-            use_pdl=self.pdl,
         )
 
     @cute.kernel
@@ -321,21 +336,20 @@ class SwapA16Gemm:
         x_tok = lane // Int32(xc)
         x_col = Int32(16) * (lane % Int32(xc))
         w_src = w_base + Int64(w_row) * Int64(self.k) + Int64(w_col)
-        w_dst = w_row * Int32(self.wp) + w_col
         x_src = x_base + Int64(x_tok) * Int64(2 * self.k) + Int64(x_col)
-        x_dst = Int32(self.w_bytes) + x_tok * Int32(self.xp) + x_col
+        # copy j of a lane writes row w_row + j (32 / wc): the swizzle repeats every 8 rows
+        w_dst = [
+            (w_row + Int32(v * (32 // wc))) * Int32(self.wp)
+            + (w_col ^ (Int32(16) * self._wsw(w_row + Int32(v * (32 // wc)))))
+            for v in range(self._w_variants())
+        ]
+        x_dst = [
+            Int32(self.w_bytes) + (x_tok + Int32(v * (32 // xc))) * Int32(self.xp)
+            + (x_col ^ (Int32(32) * ((x_tok + Int32(v * (32 // xc))) % Int32(4))))
+            for v in range(self._x_variants())
+        ]
         s_src = s_base + Int64(16) * Int64(lane)
         s_dst = Int32(self.w_bytes + self.x_bytes) + Int32(16) * lane
-        # PDL: the first stages' weights and scales stream before the preceding grid completes;
-        # activations wait for it.
-        pre = min(self.stages, self.nk) if self.pdl else 0
-        if cutlass.const_expr(pre > 0):
-            n_first = Int64(cta % Int32(self.nb)) * Int64(self.bn)
-            k_first = Int64(cta // Int32(self.nb)) * Int64(self.ks)
-            for ahead in cutlass.range_constexpr(pre):
-                self._weights(ring + Int32(ahead * self.stage_bytes), w_src, w_dst, s_src, s_dst, n_first,
-                              k_first + Int64(ahead * self.bk), ahead % self.sc == 0)
-            cute.arch.griddepcontrol_wait()
         slot = Int32(0)
         phase = Int32(1)
         for i in cutlass.range(my_units, unroll=1):
@@ -347,18 +361,13 @@ class SwapA16Gemm:
                 k0 = Int64(k_slice) * Int64(self.ks) + Int64(step) * Int64(self.bk)
                 cute.arch.mbarrier_wait(mbar + (Int32(self.stages) + slot), phase)
                 stage = ring + slot * Int32(self.stage_bytes)
-                fresh = Int32(1)
-                if cutlass.const_expr(pre > 0):
-                    if i == Int32(0):
-                        if step < Int32(pre):
-                            fresh = Int32(0)
-                if fresh == Int32(1):
-                    self._weights(stage, w_src, w_dst, s_src, s_dst, n0, k0, step % Int32(self.sc) == Int32(0))
+                self._weights(stage, w_src, w_dst, s_src, s_dst, n0, k0, step % Int32(self.sc) == Int32(0))
                 x_at = x_src + k0 * Int64(2)
+                xv = self._x_variants()
                 for j in cutlass.range_constexpr(-(-8 * self.nt * xc // 32)):
                     if x_tok + Int32(j * (32 // xc)) < rows:
                         _cp_async_16(
-                            stage + x_dst + Int32(j * (32 // xc) * self.xp),
+                            stage + x_dst[j % xv] + Int32((j - j % xv) * (32 // xc) * self.xp),
                             x_at + Int64(j * (32 // xc) * 2 * self.k),
                         )
                 _cp_async_arrive(shared_ptr_to_u32(mbar + slot))
@@ -371,10 +380,11 @@ class SwapA16Gemm:
     def _weights(self, stage, w_src, w_dst, s_src, s_dst, n0, k0, scales):
         """Issue one stage's weight rows (and its scale blocks when ``scales``)."""
         wc = self.bk // 16
+        wv = self._w_variants()
         w_at = w_src + n0 * Int64(self.k) + k0
         for j in cutlass.range_constexpr(self.bn * wc // 32):
             _cp_async_16(
-                stage + w_dst + Int32(j * (32 // wc) * self.wp),
+                stage + w_dst[j % wv] + Int32((j - j % wv) * (32 // wc) * self.wp),
                 w_at + Int64(j * (32 // wc) * self.k),
             )
         if scales:
@@ -394,15 +404,18 @@ class SwapA16Gemm:
         sub = cw % Int32(4)
         line = Int32(8) * sub + g
         row0 = Int32(128) * (cw // Int32(4)) + line
-        w_off = row0 * Int32(self.wp) + Int32(4) * t
         s_off = Int32(self.w_bytes + self.x_bytes) + (cw // Int32(4)) * Int32(self.kb * 512) + line * Int32(16)
-        x_off = Int32(self.w_bytes) + g * Int32(self.xp) + Int32(8) * t
+        # All of this thread's weight rows are g mod 8 (and token rows g mod 4): one swizzle each.
+        w_row = row0 * Int32(self.wp) + Int32(4) * t
+        w_sw = Int32(16) * self._wsw(row0)
+        w_off = [w_row + (Int32(16 * c) ^ w_sw) for c in range(min(8, self.bk // 16))]
+        x_row = Int32(self.w_bytes) + g * Int32(self.xp) + Int32(16) * (t // Int32(2)) + Int32(8) * (t % Int32(2))
+        x_sw = Int32(32) * (g % Int32(4))
+        x_off = [x_row + (Int32(64 * p1 + 32 * hh) ^ x_sw) for p1 in range(2) for hh in range(2)]
         out_base = get_ptr_as_int64(out, Int64(0))
         part_base = get_ptr_as_int64(partials, Int64(0))
         acc = cute.make_rmem_tensor((2 * nt * 4,), Float32)
         sc = cute.make_rmem_tensor((16,), Uint32)
-        if cutlass.const_expr(self.pdl):
-            cute.arch.griddepcontrol_wait()  # outputs and partials are written after the preceding grid
         slot = Int32(0)
         phase = Int32(0)
         for i in cutlass.range(my_units, unroll=1):
@@ -414,8 +427,8 @@ class SwapA16Gemm:
                 for parity in cutlass.range_constexpr(self.sc):
                     cute.arch.mbarrier_wait(mbar + slot, phase)
                     stage = ring + slot * Int32(self.stage_bytes)
-                    wbase = stage + w_off
-                    xbase = stage + x_off
+                    wbase = [stage + o for o in w_off]
+                    xbase = [stage + o for o in x_off]
                     for p in cutlass.range_constexpr(self.bk // 32):
                         group = parity * (self.bk // 32) + p  # 32-K group within the stage's scale blocks
                         grp = group % 4
@@ -427,15 +440,18 @@ class SwapA16Gemm:
                         # B fragments of both MMAs: (K 4t..4t+3, K 16+4t..19+4t) of token g
                         lo = []
                         hi = []
+                        x_lo = xbase[2 * (p % 2)]
+                        x_hi = xbase[2 * (p % 2) + 1]
                         for j in cutlass.range_constexpr(nt):
-                            lo.append(_lds_v2(xbase, 8 * j * self.xp + 64 * p))
-                            hi.append(_lds_v2(xbase, 8 * j * self.xp + 64 * p + 32))
+                            lo.append(_lds_v2(x_lo, 8 * j * self.xp + 128 * (p // 2)))
+                            hi.append(_lds_v2(x_hi, 8 * j * self.xp + 128 * (p // 2)))
                         frags = []
                         for rt in cutlass.range_constexpr(2):
                             frags.append(
                                 _a_fragments(
-                                    wbase,
-                                    64 * rt * self.wp + 32 * p,
+                                    wbase[(2 * p) % 8],
+                                    wbase[(2 * p + 1) % 8],
+                                    64 * rt * self.wp + 128 * ((2 * p) // 8),
                                     32 * self.wp,
                                     sc[4 * (2 * rt) + grp],
                                     sc[4 * (2 * rt + 1) + grp],

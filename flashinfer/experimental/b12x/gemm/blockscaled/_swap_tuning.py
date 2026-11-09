@@ -19,18 +19,19 @@ SWAP_SPLIT_K = (1, 2, 4, 8)
 SWAP_WARPS = (4, 8)
 # SM120 opt-in shared memory per block is 99 KiB; the ring and its mbarriers are all of it.
 SWAP_SMEM_LIMIT = 99 << 10
+SWAP_SMEM_SLACK = 256  # allocator alignment headroom
 SWAP_MAX_STAGES = 8
 
 
 def swap_stage_bytes(num_tokens, warps, tile_k):
     """One ring stage: raw weight rows, activation rows and the UE8M0 128x4 scale blocks it spans.
 
-    Row pitches keep the fragment loads conflict-free: weights ``tile_k + 16`` bytes
-    (``ld.shared.u32``), activations ``2 tile_k + 32`` bytes (``ld.shared.v2.b32``).
+    Rows are unpadded; an XOR swizzle of their 16-byte chunks keeps the fragment loads
+    conflict-free (``ld.shared.u32`` weights, ``ld.shared.v2.b32`` activations).
     """
     token_tiles = -(-num_tokens // 8)
-    weights = 32 * warps * (tile_k + 16)
-    activations = 8 * token_tiles * (2 * tile_k + 32)
+    weights = 32 * warps * tile_k
+    activations = 8 * token_tiles * 2 * tile_k
     scales = 32 * warps // 128 * max(1, tile_k // 128) * 512
     return -(-(weights + activations + scales) // 128) * 128
 
@@ -38,7 +39,7 @@ def swap_stage_bytes(num_tokens, warps, tile_k):
 def swap_stages(num_tokens, warps, tile_k):
     """As many stages as fit (up to 8); fewer than 2 means the tile does not fit."""
     stage = swap_stage_bytes(num_tokens, warps, tile_k)
-    return min(SWAP_MAX_STAGES, (SWAP_SMEM_LIMIT - 1024) // (stage + 16))
+    return min(SWAP_MAX_STAGES, (SWAP_SMEM_LIMIT - SWAP_SMEM_SLACK) // (stage + 16))
 
 
 def swap_ctas(query, config, sm_count):
