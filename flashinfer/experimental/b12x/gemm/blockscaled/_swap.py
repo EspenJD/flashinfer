@@ -54,7 +54,14 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 
-from ._swap_tuning import SWAP_ROWS, SWAP_TILE_K, SWAP_WARPS, swap_ctas, swap_stage_bytes, swap_stages
+from ._swap_tuning import (
+    SWAP_GROUP_ROWS,
+    SWAP_TILE_K,
+    swap_ctas,
+    swap_geometry,
+    swap_stage_bytes,
+    swap_stages,
+)
 
 
 def _asm(result_types, operands, text, constraints, side_effects, loc, ip):
@@ -213,18 +220,29 @@ def _flat(pointer: cute.Pointer):
 
 
 class SwapA16Gemm:
-    """Persistent warp-specialized swapped MXFP8 A16 GEMM for one (N, K, split, row tile)."""
+    """Persistent warp-specialized swapped MXFP8 A16 GEMM for one (N, K, split, row tile).
 
-    def __init__(self, n, k, split, warps, tile_k, n_tiles, stages, ctas):
-        if warps not in SWAP_WARPS or tile_k not in SWAP_TILE_K:
-            raise ValueError("swap A16: warps 4/8, tile_k 64/128/256")
+    ``warps`` row warps (4/8) own 32 weight rows each; ``groups`` (1/2) token groups split the
+    ``n_tiles`` token tiles, so ``warps * groups`` consumer warps (at most 8) run beside the producer.
+    """
+
+    def __init__(self, n, k, split, warps, tile_k, n_tiles, stages, ctas, groups=1):
+        if warps not in (4, 8) or groups not in (1, 2) or warps * groups > 8 or tile_k not in SWAP_TILE_K:
+            raise ValueError("swap A16: 4/8 row warps x 1/2 token groups (<= 8 warps), tile_k 64/128/256")
         self.n, self.k, self.split = int(n), int(k), int(split)
         self.warps, self.bk, self.nt = int(warps), int(tile_k), int(n_tiles)
+        self.groups = int(groups)
+        self.ntw = -(-self.nt // self.groups)  # token tiles per consumer warp
+        self.consumers = self.warps * self.groups
         self.stages, self.ctas = int(stages), int(ctas)
         self.bn = 32 * self.warps
         self.ks = self.k // self.split
-        if self.n % self.bn or self.ks % max(128, self.bk) or not 1 <= self.nt <= SWAP_ROWS // 8:
-            raise ValueError("swap A16: N % (32 warps), K slice % max(128, tile_k), 1..8 token tiles")
+        if (
+            self.n % self.bn
+            or self.ks % max(128, self.bk)
+            or not 1 <= self.nt <= self.groups * SWAP_GROUP_ROWS // 8
+        ):
+            raise ValueError("swap A16: N % (32 warps), K slice % max(128, tile_k), 1..8 token tiles per group")
         self.nk = self.ks // self.bk
         self.nb = self.n // self.bn
         self.units = self.nb * self.split
@@ -235,10 +253,10 @@ class SwapA16Gemm:
         self.wp = self.bk
         self.xp = 2 * self.bk
         self.w_bytes = self.bn * self.wp
-        self.x_bytes = 8 * self.nt * self.xp
+        self.x_bytes = 8 * self.ntw * self.groups * self.xp  # every group reads whole tiles
         self.s_bytes = (self.bn // 128) * self.kb * 512
-        self.stage_bytes = swap_stage_bytes(8 * self.nt, self.warps, self.bk)
-        self.threads = 32 * (self.warps + 1)
+        self.stage_bytes = swap_stage_bytes(8 * self.nt, self.warps, self.bk, self.groups)
+        self.threads = 32 * (self.consumers + 1)
 
     def smem_bytes(self):
         return self.stages * self.stage_bytes + 16 * self.stages
@@ -310,7 +328,7 @@ class SwapA16Gemm:
         if tid == Int32(0):
             for i in cutlass.range_constexpr(self.stages):
                 cute.arch.mbarrier_init(mbar + i, Int32(32))
-                cute.arch.mbarrier_init(mbar + (self.stages + i), Int32(self.warps))
+                cute.arch.mbarrier_init(mbar + (self.stages + i), Int32(self.consumers))
             cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
         my_units = (Int32(self.units) - cta + Int32(self.ctas - 1)) // Int32(self.ctas)
@@ -397,8 +415,10 @@ class SwapA16Gemm:
                     )
 
     @cute.jit
-    def _consume(self, out, partials, rows, ring, mbar, cta, cw, lane, my_units):
-        nt = self.nt
+    def _consume(self, out, partials, rows, ring, mbar, cta, consumer, lane, my_units):
+        nt = self.ntw
+        cw = consumer % Int32(self.warps)  # row warp
+        tile0 = (consumer // Int32(self.warps)) * Int32(self.ntw)  # first token tile of this warp's group
         g = lane // Int32(4)
         t = lane % Int32(4)
         sub = cw % Int32(4)
@@ -409,7 +429,12 @@ class SwapA16Gemm:
         w_row = row0 * Int32(self.wp) + Int32(4) * t
         w_sw = Int32(16) * self._wsw(row0)
         w_off = [w_row + (Int32(16 * c) ^ w_sw) for c in range(min(8, self.bk // 16))]
-        x_row = Int32(self.w_bytes) + g * Int32(self.xp) + Int32(16) * (t // Int32(2)) + Int32(8) * (t % Int32(2))
+        x_row = (
+            Int32(self.w_bytes)
+            + (Int32(8) * tile0 + g) * Int32(self.xp)
+            + Int32(16) * (t // Int32(2))
+            + Int32(8) * (t % Int32(2))
+        )
         x_sw = Int32(32) * (g % Int32(4))
         x_off = [x_row + (Int32(64 * p1 + 32 * hh) ^ x_sw) for p1 in range(2) for hh in range(2)]
         out_base = get_ptr_as_int64(out, Int64(0))
@@ -482,7 +507,7 @@ class SwapA16Gemm:
             for rt in cutlass.range_constexpr(2):
                 for j in cutlass.range_constexpr(nt):
                     q = (rt * nt + j) * 4
-                    tok = Int32(8 * j) + Int32(2) * t
+                    tok = Int32(8) * (tile0 + Int32(j)) + Int32(2) * t
                     for e in cutlass.range_constexpr(4):
                         token = tok + Int32(e % 2)
                         n_idx = n_row + Int64(64 * rt + 32 * (e // 2))
@@ -510,18 +535,20 @@ def compile_swap(query, config, ordinal, sm_count):
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("swap A16 GEMM must be prewarmed before CUDA graph capture")
     n, k, rows = query.out_features, query.padded_in_features, query.num_tokens
-    stages = swap_stages(rows, config.mma_warps, config.tile_k)
+    warps, groups = swap_geometry(config.tile_m, config.mma_warps)
+    stages = swap_stages(rows, warps, config.tile_k, groups)
     launch = SwapA16Gemm(
         n,
         k,
         config.split_k,
-        config.mma_warps,
+        warps,
         config.tile_k,
         -(-rows // 8),
         stages,
         swap_ctas(query, config, sm_count),
+        groups,
     )
-    key = (n, k, launch.split, launch.warps, launch.bk, launch.nt, launch.stages, launch.ctas)
+    key = (n, k, launch.split, launch.warps, launch.bk, launch.nt, launch.stages, launch.ctas, launch.groups)
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     with torch.cuda.device(ordinal):
         programs = {
