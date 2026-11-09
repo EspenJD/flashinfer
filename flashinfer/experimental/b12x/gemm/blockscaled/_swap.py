@@ -214,25 +214,27 @@ def _flat(pointer: cute.Pointer):
 class SwapA16Gemm:
     """Persistent warp-specialized swapped MXFP8 A16 GEMM for one (N, K, split, row tile)."""
 
-    def __init__(self, n, k, split, warps, tile_k, n_tiles, stages, ctas):
+    def __init__(self, n, k, split, warps, tile_k, n_tiles, stages, ctas, pdl=False):
         if warps not in SWAP_WARPS or tile_k not in SWAP_TILE_K:
             raise ValueError("swap A16: warps 4/8, tile_k 64/128")
         self.n, self.k, self.split = int(n), int(k), int(split)
         self.warps, self.bk, self.nt = int(warps), int(tile_k), int(n_tiles)
         self.stages, self.ctas = int(stages), int(ctas)
+        self.pdl = bool(pdl)
         self.bn = 32 * self.warps
         self.ks = self.k // self.split
-        if self.n % self.bn or self.ks % 128 or not 1 <= self.nt <= SWAP_ROWS // 8:
-            raise ValueError("swap A16: N % (32 warps), K slice % 128, 1..8 token tiles")
+        if self.n % self.bn or self.ks % max(128, self.bk) or not 1 <= self.nt <= SWAP_ROWS // 8:
+            raise ValueError("swap A16: N % (32 warps), K slice % max(128, tile_k), 1..8 token tiles")
         self.nk = self.ks // self.bk
         self.nb = self.n // self.bn
         self.units = self.nb * self.split
-        self.sc = 128 // self.bk  # K steps per UE8M0 128x4 scale block
+        self.sc = max(1, 128 // self.bk)  # K steps per UE8M0 128x4 scale block (at least one)
+        self.kb = max(1, self.bk // 128)  # scale blocks per K step and 128-row block
         self.wp = self.bk + 16  # raw weight row pitch: conflict-free u32 fragment reads
         self.xp = 2 * self.bk + 32  # activation row pitch: conflict-free v2 fragment reads
         self.w_bytes = self.bn * self.wp
         self.x_bytes = 8 * self.nt * self.xp
-        self.s_bytes = (self.bn // 128) * 512
+        self.s_bytes = (self.bn // 128) * self.kb * 512
         self.stage_bytes = swap_stage_bytes(8 * self.nt, self.warps, self.bk)
         self.threads = 32 * (self.warps + 1)
 
@@ -267,6 +269,7 @@ class SwapA16Gemm:
             block=(self.threads, 1, 1),
             min_blocks_per_mp=1,
             stream=stream,
+            use_pdl=self.pdl,
         )
 
     @cute.kernel
@@ -323,6 +326,16 @@ class SwapA16Gemm:
         x_dst = Int32(self.w_bytes) + x_tok * Int32(self.xp) + x_col
         s_src = s_base + Int64(16) * Int64(lane)
         s_dst = Int32(self.w_bytes + self.x_bytes) + Int32(16) * lane
+        # PDL: the first stages' weights and scales stream before the preceding grid completes;
+        # activations wait for it.
+        pre = min(self.stages, self.nk) if self.pdl else 0
+        if cutlass.const_expr(pre > 0):
+            n_first = Int64(cta % Int32(self.nb)) * Int64(self.bn)
+            k_first = Int64(cta // Int32(self.nb)) * Int64(self.ks)
+            for ahead in cutlass.range_constexpr(pre):
+                self._weights(ring + Int32(ahead * self.stage_bytes), w_src, w_dst, s_src, s_dst, n_first,
+                              k_first + Int64(ahead * self.bk), ahead % self.sc == 0)
+            cute.arch.griddepcontrol_wait()
         slot = Int32(0)
         phase = Int32(1)
         for i in cutlass.range(my_units, unroll=1):
@@ -334,12 +347,13 @@ class SwapA16Gemm:
                 k0 = Int64(k_slice) * Int64(self.ks) + Int64(step) * Int64(self.bk)
                 cute.arch.mbarrier_wait(mbar + (Int32(self.stages) + slot), phase)
                 stage = ring + slot * Int32(self.stage_bytes)
-                w_at = w_src + n0 * Int64(self.k) + k0
-                for j in cutlass.range_constexpr(self.bn * wc // 32):
-                    _cp_async_16(
-                        stage + w_dst + Int32(j * (32 // wc) * self.wp),
-                        w_at + Int64(j * (32 // wc) * self.k),
-                    )
+                fresh = Int32(1)
+                if cutlass.const_expr(pre > 0):
+                    if i == Int32(0):
+                        if step < Int32(pre):
+                            fresh = Int32(0)
+                if fresh == Int32(1):
+                    self._weights(stage, w_src, w_dst, s_src, s_dst, n0, k0, step % Int32(self.sc) == Int32(0))
                 x_at = x_src + k0 * Int64(2)
                 for j in cutlass.range_constexpr(-(-8 * self.nt * xc // 32)):
                     if x_tok + Int32(j * (32 // xc)) < rows:
@@ -347,18 +361,30 @@ class SwapA16Gemm:
                             stage + x_dst + Int32(j * (32 // xc) * self.xp),
                             x_at + Int64(j * (32 // xc) * 2 * self.k),
                         )
-                if step % Int32(self.sc) == Int32(0):
-                    s_at = s_src + (n0 // Int64(128) * Int64(self.k // 128) + k0 // Int64(128)) * Int64(512)
-                    for j in cutlass.range_constexpr(self.bn // 128):
-                        _cp_async_16(
-                            stage + s_dst + Int32(512 * j),
-                            s_at + Int64(j * (self.k // 128) * 512),
-                        )
                 _cp_async_arrive(shared_ptr_to_u32(mbar + slot))
                 slot = slot + Int32(1)
                 if slot == Int32(self.stages):
                     slot = Int32(0)
                     phase = phase ^ Int32(1)
+
+    @cute.jit
+    def _weights(self, stage, w_src, w_dst, s_src, s_dst, n0, k0, scales):
+        """Issue one stage's weight rows (and its scale blocks when ``scales``)."""
+        wc = self.bk // 16
+        w_at = w_src + n0 * Int64(self.k) + k0
+        for j in cutlass.range_constexpr(self.bn * wc // 32):
+            _cp_async_16(
+                stage + w_dst + Int32(j * (32 // wc) * self.wp),
+                w_at + Int64(j * (32 // wc) * self.k),
+            )
+        if scales:
+            s_at = s_src + (n0 // Int64(128) * Int64(self.k // 128) + k0 // Int64(128)) * Int64(512)
+            for j in cutlass.range_constexpr(self.bn // 128):
+                for b in cutlass.range_constexpr(self.kb):
+                    _cp_async_16(
+                        stage + s_dst + Int32(512 * (j * self.kb + b)),
+                        s_at + Int64((j * (self.k // 128) + b) * 512),
+                    )
 
     @cute.jit
     def _consume(self, out, partials, rows, ring, mbar, cta, cw, lane, my_units):
@@ -369,33 +395,35 @@ class SwapA16Gemm:
         line = Int32(8) * sub + g
         row0 = Int32(128) * (cw // Int32(4)) + line
         w_off = row0 * Int32(self.wp) + Int32(4) * t
-        s_off = Int32(self.w_bytes + self.x_bytes) + (cw // Int32(4)) * Int32(512) + line * Int32(16)
+        s_off = Int32(self.w_bytes + self.x_bytes) + (cw // Int32(4)) * Int32(self.kb * 512) + line * Int32(16)
         x_off = Int32(self.w_bytes) + g * Int32(self.xp) + Int32(8) * t
         out_base = get_ptr_as_int64(out, Int64(0))
         part_base = get_ptr_as_int64(partials, Int64(0))
         acc = cute.make_rmem_tensor((2 * nt * 4,), Float32)
         sc = cute.make_rmem_tensor((16,), Uint32)
+        if cutlass.const_expr(self.pdl):
+            cute.arch.griddepcontrol_wait()  # outputs and partials are written after the preceding grid
         slot = Int32(0)
         phase = Int32(0)
         for i in cutlass.range(my_units, unroll=1):
             unit = cta + i * Int32(self.ctas)
             block = unit % Int32(self.nb)
             k_slice = unit // Int32(self.nb)
-            for q in cutlass.range_constexpr(2 * nt * 4):
-                acc[q] = Float32(0.0)
+            acc.fill(0.0)
             for outer in cutlass.range(self.nk // self.sc, unroll=1):
                 for parity in cutlass.range_constexpr(self.sc):
                     cute.arch.mbarrier_wait(mbar + slot, phase)
                     stage = ring + slot * Int32(self.stage_bytes)
-                    if cutlass.const_expr(parity == 0):
-                        words = ld_shared_v4_u32(stage + s_off)
-                        for j in cutlass.range_constexpr(4):
-                            for grp in cutlass.range_constexpr(4):
-                                sc[4 * j + grp] = _scale_pair(words[j], grp)
                     wbase = stage + w_off
                     xbase = stage + x_off
                     for p in cutlass.range_constexpr(self.bk // 32):
-                        grp = parity * (self.bk // 32) + p
+                        group = parity * (self.bk // 32) + p  # 32-K group within the stage's scale blocks
+                        grp = group % 4
+                        if cutlass.const_expr(grp == 0):  # a new 128-K scale block: this thread's 4 rows x 4 groups
+                            words = ld_shared_v4_u32(stage + s_off + Int32(512 * (p // 4)))
+                            for j in cutlass.range_constexpr(4):
+                                for q in cutlass.range_constexpr(4):
+                                    sc[4 * j + q] = _scale_pair(words[j], q)
                         # B fragments of both MMAs: (K 4t..4t+3, K 16+4t..19+4t) of token g
                         lo = []
                         hi = []

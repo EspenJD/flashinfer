@@ -2,7 +2,7 @@
 
 The swap kernel (``_swap.py``) gives the fused lowering's bits at the same ``split_k``, so a
 selection may trade a fused choice for a swap one only at an unchanged split. Knobs reuse the
-A16 fields: ``split_k`` is the K slice count, ``tile_k`` the staged K step (64/128),
+A16 fields: ``split_k`` is the K slice count, ``tile_k`` the staged K step (64/128/256),
 ``mma_warps`` the consumer warps (4/8) and ``tile_n = 32 * mma_warps`` the weight rows per unit.
 ``tile_m`` is the row capacity and is always 64: every row of a call shares each decoded weight
 fragment, and the program covers ``ceil(num_tokens / 8)`` token tiles of eight. Pipeline depth
@@ -14,7 +14,7 @@ from __future__ import annotations
 from ._fused_tuning import fused_supported, fused_workspace_bytes
 
 SWAP_ROWS = 64
-SWAP_TILE_K = (64, 128)
+SWAP_TILE_K = (64, 128, 256)
 SWAP_SPLIT_K = (1, 2, 4, 8)
 SWAP_WARPS = (4, 8)
 # SM120 opt-in shared memory per block is 99 KiB; the ring and its mbarriers are all of it.
@@ -23,7 +23,7 @@ SWAP_MAX_STAGES = 8
 
 
 def swap_stage_bytes(num_tokens, warps, tile_k):
-    """One ring stage: raw weight rows, activation rows and a 128-row UE8M0 scale block per 128 rows.
+    """One ring stage: raw weight rows, activation rows and the UE8M0 128x4 scale blocks it spans.
 
     Row pitches keep the fragment loads conflict-free: weights ``tile_k + 16`` bytes
     (``ld.shared.u32``), activations ``2 tile_k + 32`` bytes (``ld.shared.v2.b32``).
@@ -31,7 +31,7 @@ def swap_stage_bytes(num_tokens, warps, tile_k):
     token_tiles = -(-num_tokens // 8)
     weights = 32 * warps * (tile_k + 16)
     activations = 8 * token_tiles * (2 * tile_k + 32)
-    scales = 32 * warps // 128 * 512
+    scales = 32 * warps // 128 * max(1, tile_k // 128) * 512
     return -(-(weights + activations + scales) // 128) * 128
 
 
@@ -73,9 +73,9 @@ def validate_swap(query, config, device):
     ):
         raise ValueError("invalid swap A16 launch geometry")
     if query.out_features % config.tile_n or query.padded_in_features % (
-        config.split_k * 128
+        config.split_k * max(128, config.tile_k)
     ):
-        raise ValueError("swap A16 rows must divide N and each K slice must be whole 128-K scale blocks")
+        raise ValueError("swap A16 rows must divide N and each K slice must be whole K steps and scale blocks")
     if swap_stages(query.num_tokens, config.mma_warps, config.tile_k) < 2:
         raise ValueError("swap A16 ring needs two stages in shared memory")
     if (
@@ -95,7 +95,7 @@ def swap_candidate(query, device, parameters):
         or parameters["tile_k"] not in SWAP_TILE_K
         or split not in SWAP_SPLIT_K
         or query.out_features % (32 * warps)
-        or query.padded_in_features % (split * 128)
+        or query.padded_in_features % (split * max(128, parameters["tile_k"]))
     ):
         return False
     sms = device.sm_count if device is not None else 1
