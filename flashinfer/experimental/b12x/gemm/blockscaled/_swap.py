@@ -573,12 +573,11 @@ _POINTER_TYPES = (cutlass.BFloat16, cutlass.Uint8, cutlass.Uint8, cutlass.BFloat
 
 def run_swap(programs, config, source, values, scale_bytes, out, workspace, m):
     import torch
-    import triton
 
     from b12x._lib.utils.device import current_cuda_stream
     from b12x._lib.utils.pointers import make_ptr
 
-    from ._fused import FUSED_REDUCE_BLOCK
+    from ._fused import run_fused_reduce
 
     n = out.shape[-1]
     partials = (
@@ -592,7 +591,5 @@ def run_swap(programs, config, source, values, scale_bytes, out, workspace, m):
     )
     programs["swap"](*pointers, Int32(m), current_cuda_stream())
     if config.split_k > 1:
-        programs["fused_reduce"][(m, triton.cdiv(n, FUSED_REDUCE_BLOCK), 1)](
-            partials, out, m, n, config.split_k, FUSED_REDUCE_BLOCK
-        )
+        run_fused_reduce(programs, config, partials, out, m, n)
     return out

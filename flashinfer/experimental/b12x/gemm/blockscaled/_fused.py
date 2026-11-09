@@ -15,6 +15,10 @@ product once, as the FP32 multiply and ``cvt.rn.bf16x2.f32`` they replace did, s
 the decoded weights are bit-identical for all 256 x 256 code/exponent pairs
 (e = 0 gives zero in both: ``ex2.approx.ftz`` flushes 2^-127). That is 2.5x fewer
 instructions per weight, which counts when decode runs at the power cap.
+
+Both kernels launch programmatically (PDL, SM90+): the launch may start while the previous kernel in
+the stream still runs, and each CTA waits on griddepcontrol.wait before its first global access, then
+releases the next programmatic launch. Only launch order changes, never the arithmetic.
 """
 
 from __future__ import annotations
@@ -28,6 +32,20 @@ from ._fused_tuning import fused_stages
 
 FUSED_GROUP_M = 8
 FUSED_REDUCE_BLOCK = 512
+
+
+def fused_pdl():
+    """Programmatic launches need SM90+ (the fused path itself runs on SM120/SM121 only)."""
+    return torch.cuda.get_device_capability()[0] >= 9
+
+
+@triton.jit
+def _pdl_enter(PDL: tl.constexpr):
+    if PDL:
+        # Wait for the previous grid (and, through its own wait, every earlier one) before touching
+        # memory, then let the next programmatic launch start while this grid runs.
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -69,6 +87,7 @@ def _a16_mxfp8_fused(
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
     SPLIT: tl.constexpr,
+    PDL: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     split = tl.program_id(1)
@@ -86,6 +105,7 @@ def _a16_mxfp8_fused(
     rg = tl.arange(0, G)
     KS: tl.constexpr = K // SPLIT
     k_first = split * KS
+    _pdl_enter(PDL)
     a_ptrs = A + rm.to(tl.int64)[:, None] * K + (k_first + rk)[None, :]
     w_ptrs = W + rn.to(tl.int64)[:, None] * K + (k_first + rk)[None, :]
     rows = rm[:, None] < M
@@ -106,7 +126,9 @@ def _a16_mxfp8_fused(
 
 
 @triton.jit(do_not_specialize=["M"], do_not_specialize_on_alignment=["M"])
-def _sum_split_partials(P, C, M, N: tl.constexpr, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
+def _sum_split_partials(P, C, M, N: tl.constexpr, SPLIT: tl.constexpr, BLOCK: tl.constexpr,
+                        PDL: tl.constexpr = False):
+    _pdl_enter(PDL)
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < N
@@ -123,6 +145,7 @@ def fused_grid(config, m, n):
 def compile_fused(query, config):
     """Warm the fused GEMM (and its split reduction) for this plan's shape."""
     n, k = query.out_features, query.padded_in_features
+    pdl = fused_pdl()
     programs = {
         "fused": _a16_mxfp8_fused.warmup(
             torch.bfloat16,
@@ -138,8 +161,10 @@ def compile_fused(query, config):
             BLOCK_K=config.tile_k,
             GROUP_M=FUSED_GROUP_M,
             SPLIT=config.split_k,
+            PDL=pdl,
             num_warps=config.mma_warps,
             num_stages=fused_stages(config),
+            launch_pdl=pdl,
             grid=fused_grid(config, query.num_tokens, n),
         )
     }
@@ -151,6 +176,7 @@ def compile_fused(query, config):
 def compile_fused_reduce(query, config):
     """Warm only the ordered split-K reduction (the swap backend shares it without the fused GEMM)."""
     n = query.out_features
+    pdl = fused_pdl()
     return _sum_split_partials.warmup(
         torch.float32,
         torch.bfloat16,
@@ -158,14 +184,17 @@ def compile_fused_reduce(query, config):
         N=n,
         SPLIT=config.split_k,
         BLOCK=FUSED_REDUCE_BLOCK,
+        PDL=pdl,
         num_warps=4,
         num_stages=1,
+        launch_pdl=pdl,
         grid=(query.num_tokens, triton.cdiv(n, FUSED_REDUCE_BLOCK), 1),
     )
 
 
 def run_fused(programs, config, source, values, scale_bytes, out, workspace, m):
     n, k = out.shape[-1], source.shape[-1]
+    pdl = programs["fused"].metadata.launch_pdl
     partials = (
         workspace[: config.split_k * m * n * 4].view(torch.float32)
         if config.split_k > 1
@@ -185,9 +214,16 @@ def run_fused(programs, config, source, values, scale_bytes, out, workspace, m):
         config.tile_k,
         FUSED_GROUP_M,
         config.split_k,
+        pdl,
     )
     if config.split_k > 1:
-        programs["fused_reduce"][(m, triton.cdiv(n, FUSED_REDUCE_BLOCK), 1)](
-            partials, out, m, n, config.split_k, FUSED_REDUCE_BLOCK
-        )
+        run_fused_reduce(programs, config, partials, out, m, n)
     return out
+
+
+def run_fused_reduce(programs, config, partials, out, m, n):
+    """The ordered split-K sum, with the PDL switch its warmup compiled."""
+    reduce = programs["fused_reduce"]
+    reduce[(m, triton.cdiv(n, FUSED_REDUCE_BLOCK), 1)](
+        partials, out, m, n, config.split_k, FUSED_REDUCE_BLOCK, reduce.metadata.launch_pdl
+    )
