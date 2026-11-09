@@ -530,7 +530,7 @@ def compile_swap(query, config, ordinal, sm_count):
     from b12x._lib.utils.device import current_cuda_stream
     from b12x._lib.utils.pointers import make_ptr
 
-    from ._fused import compile_fused
+    from ._fused import compile_fused_reduce
 
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("swap A16 GEMM must be prewarmed before CUDA graph capture")
@@ -562,7 +562,9 @@ def compile_swap(query, config, ordinal, sm_count):
         }
         if config.split_k > 1:
             # The fused lowering's ordered reduction: same partial layout, same sum order.
-            programs["fused_reduce"] = compile_fused(query, config)["fused_reduce"]
+            # Only the reduction: warming the whole fused lowering here would observe a program this
+            # factory does not return, which the export's compile pool rejects.
+            programs["fused_reduce"] = compile_fused_reduce(query, config)
     return programs
 
 

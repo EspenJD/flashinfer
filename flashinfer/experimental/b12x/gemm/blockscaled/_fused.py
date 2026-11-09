@@ -144,18 +144,24 @@ def compile_fused(query, config):
         )
     }
     if config.split_k > 1:
-        programs["fused_reduce"] = _sum_split_partials.warmup(
-            torch.float32,
-            torch.bfloat16,
-            query.num_tokens,
-            N=n,
-            SPLIT=config.split_k,
-            BLOCK=FUSED_REDUCE_BLOCK,
-            num_warps=4,
-            num_stages=1,
-            grid=(query.num_tokens, triton.cdiv(n, FUSED_REDUCE_BLOCK), 1),
-        )
+        programs["fused_reduce"] = compile_fused_reduce(query, config)
     return programs
+
+
+def compile_fused_reduce(query, config):
+    """Warm only the ordered split-K reduction (the swap backend shares it without the fused GEMM)."""
+    n = query.out_features
+    return _sum_split_partials.warmup(
+        torch.float32,
+        torch.bfloat16,
+        query.num_tokens,
+        N=n,
+        SPLIT=config.split_k,
+        BLOCK=FUSED_REDUCE_BLOCK,
+        num_warps=4,
+        num_stages=1,
+        grid=(query.num_tokens, triton.cdiv(n, FUSED_REDUCE_BLOCK), 1),
+    )
 
 
 def run_fused(programs, config, source, values, scale_bytes, out, workspace, m):
