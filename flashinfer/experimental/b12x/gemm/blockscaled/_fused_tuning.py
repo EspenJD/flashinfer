@@ -2,7 +2,7 @@
 
 The knobs reuse the A16 fields: ``tile_m``/``tile_n``/``tile_k`` are the CTA tile,
 ``split_k`` the number of K slices (FP32 partials plus one ordered reduction) and
-``mma_warps`` the warp count. Pipeline depth follows from the tile.
+``mma_warps`` the warp count. Pipeline depth follows from the tile (``fused_stages``).
 """
 
 from __future__ import annotations
@@ -23,7 +23,18 @@ def _stage_bytes(tile_m, tile_n, tile_k):
 
 
 def fused_stages(config):
-    return 4 if _stage_bytes(config.tile_m, config.tile_n, config.tile_k) <= 16 << 10 else 3
+    """Pipeline depth: 4 stages up to 16 KiB per stage, else 3, else 2 when 3 do not fit.
+
+    The 2-stage fallback only admits tiles that were rejected before (m32n128k128,
+    m64n128k128, m64n256k64, m128n64k128, m128n256k64); every tile that fit keeps its
+    depth, so recorded selections compile to the same programs. Depth never changes the bits:
+    each output is one FP32 chain over its K slice in k16 order at any launch geometry.
+    """
+    stage = _stage_bytes(config.tile_m, config.tile_n, config.tile_k)
+    if stage <= 16 << 10:
+        return 4
+    decoded = config.tile_n * config.tile_k * 2
+    return 3 if 3 * stage + decoded <= FUSED_SMEM_LIMIT else 2
 
 
 def fused_smem_bytes(config):
