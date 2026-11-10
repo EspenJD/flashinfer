@@ -23,10 +23,30 @@ PAGE_SIZES = (64, 128)
 MAX_Q_PER_REQ = 16
 MAX_SPLITS = 128
 DESCALE_LAYOUTS = ("tensor", "request", "head")
+DEFAULT_CONSUMER_WARPS = 8
+# Sliding-window layers: more splits than this cost more in the merge than they save in the scan.
+WINDOW_MAX_SPLITS = 4
+
+
+def _combine_bytes(head_dim_vo: int, warps: int) -> int:
+    """Key-group combine buffers: o fragments + (m, d) per consumer warp."""
+    return (warps * (head_dim_vo // 16) * 8 * 32 + 2 * warps * 2 * 32) * 4
 
 
 def _consumer_warps(query):
-    return 4 if query.head_dim_vo == 256 else 8
+    """Consumer warps per CTA; each owns 16 packed (token, head) rows.
+
+    A GQA group that needs more than the default for its full row capacity
+    (Ripple: 10 heads x 16 rows) gets them when the combine buffers still fit
+    shared memory.  One CTA then holds the whole group, so a full-context layer
+    reads the KV range once instead of once per head slice.
+    """
+    if query.head_dim_vo == 256:
+        return 4
+    need = (query.group_size * query.max_q_per_req + 15) // 16
+    if need > DEFAULT_CONSUMER_WARPS and _combine_bytes(query.head_dim_vo, need) + 2048 <= SMEM_LIMIT:
+        return need
+    return DEFAULT_CONSUMER_WARPS
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -109,7 +129,11 @@ def validate_query(query: PagedDecodeQuery) -> None:
 
 
 def _head_split_choices(query: PagedDecodeQuery) -> tuple[int, ...]:
-    return tuple(hs for hs in (1, 2, 4, 8, 16) if query.group_size % hs == 0)
+    # A sliding-window layer scans a bounded window, so finer GQA slices cost no long-context KV
+    # rereads. Groups that are not a power of two (Ripple: 10 = 2 x 5) need their own divisors
+    # there, or the whole group lands in two CTAs per KV head and the layer runs on 16 SMs.
+    sizes = (1, 2, 4, 5, 8, 10, 16) if _is_window(query) else (1, 2, 4, 8, 16)
+    return tuple(hs for hs in sizes if query.group_size % hs == 0)
 
 
 def _rows_fit(query: PagedDecodeQuery, head_splits: int) -> bool:
@@ -124,10 +148,7 @@ def _stage_bytes(query: PagedDecodeQuery, stage_rows: int, num_stages: int) -> i
         planes = (query.head_dim_qk + 127) // 128 + (query.head_dim_vo + 127) // 128
     else:
         planes = (query.head_dim_qk + query.head_dim_vo) // 64
-    combine = (
-        _consumer_warps(query) * (query.head_dim_vo // 16) * 8 * 32
-        + 2 * _consumer_warps(query) * 2 * 32
-    ) * 4
+    combine = _combine_bytes(query.head_dim_vo, _consumer_warps(query))
     return max(planes * num_stages * plane, combine)
 
 
@@ -141,12 +162,24 @@ def _split_budget(query: PagedDecodeQuery, head_splits: int) -> int:
     )
 
 
+def _is_window(query: PagedDecodeQuery) -> bool:
+    return query.causal and query.window_left >= 0
+
+
+def _window_splits(query: PagedDecodeQuery, head_splits: int) -> int:
+    """Window splits that keep one CTA per SM (Ripple, 16 rows, 1024-token window, 188 SMs:
+    5 slices x 4 splits = 160 CTAs run a layer in 12 us; unsplit 21 us; 8 splits 16 us)."""
+    ctas = max(query.max_batch * query.num_kv_heads * head_splits, 1)
+    return max(1, min(WINDOW_MAX_SPLITS, query.sm_count // ctas))
+
+
 def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     """Measured defaults on SM120 (RTX PRO 6000, 188 SMs).
 
     Full-context layers split the KV range across CTAs.  Sliding-window layers
-    scan one window per request: no split, with the GQA group sliced across
-    CTAs instead.  Non-causal (speculative-drafter) layers pick by batch size.
+    scan one window per request: the GQA group is sliced across CTAs, and the
+    window is split too while the CTAs still fit one wave.  Non-causal
+    (speculative-drafter) layers pick by batch size.
     """
     hs_choices = [hs for hs in _head_split_choices(query) if _rows_fit(query, hs)]
     if not query.causal:
@@ -170,7 +203,11 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     )
     while stages > 2 and _stage_bytes(query, 16, stages) + 2048 > SMEM_LIMIT:
         stages -= 1
-    splits = _split_budget(query, hs) if split else 1
+    if _is_window(query):
+        splits = _window_splits(query, hs)
+        split = splits > 1
+    else:
+        splits = _split_budget(query, hs) if split else 1
     return PagedDecodeConfig(
         split_kv=split,
         max_splits=splits,
@@ -226,7 +263,10 @@ def _parameters(query, device):
 def _materialize(query, device, choice):
     base = default_config(query, device)
     config = {**base.to_dict(), **dict(choice)}
-    if query.head_dim_vo == 256 and config["split_kv"]:
+    if _is_window(query):
+        config["max_splits"] = _window_splits(query, config["head_splits"])
+        config["split_kv"] = config["max_splits"] > 1
+    elif query.head_dim_vo == 256 and config["split_kv"]:
         config["max_splits"] = _split_budget(query, config["head_splits"])
     return PagedDecodeConfig(**config)
 
@@ -244,7 +284,7 @@ TUNING = TuningContract(
     validate_config=validate_config,
     default_config=default_config,
     knobs=(Knob(name="head_splits", values=None, binding=ParameterBinding.COMPILE),),
-    candidate_contract_version=6,
+    candidate_contract_version=7,
     parameters=_parameters,
     materialize=_materialize,
 )
