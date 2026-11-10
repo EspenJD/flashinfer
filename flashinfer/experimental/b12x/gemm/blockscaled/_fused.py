@@ -34,9 +34,16 @@ FUSED_GROUP_M = 8
 FUSED_REDUCE_BLOCK = 512
 
 
-def fused_pdl():
-    """Programmatic launches need SM90+ (the fused path itself runs on SM120/SM121 only)."""
-    return torch.cuda.get_device_capability()[0] >= 9
+FUSED_PDL_MAX_TOKENS = 64
+
+
+def fused_pdl(num_tokens):
+    """Programmatic launches need SM90+ (the fused path itself runs on SM120/SM121 only) and a decode-size plan.
+
+    Above 64 rows (4 requests x 16 verification rows) the plan is a prefill plan. With PDL, prefill measured
+    1.2 to 1.8% slower on an RTX PRO 6000 (2026-11-10), so those plans keep the plain launch.
+    """
+    return num_tokens <= FUSED_PDL_MAX_TOKENS and torch.cuda.get_device_capability()[0] >= 9
 
 
 @triton.jit
@@ -145,7 +152,7 @@ def fused_grid(config, m, n):
 def compile_fused(query, config):
     """Warm the fused GEMM (and its split reduction) for this plan's shape."""
     n, k = query.out_features, query.padded_in_features
-    pdl = fused_pdl()
+    pdl = fused_pdl(query.num_tokens)
     programs = {
         "fused": _a16_mxfp8_fused.warmup(
             torch.bfloat16,
@@ -176,7 +183,7 @@ def compile_fused(query, config):
 def compile_fused_reduce(query, config):
     """Warm only the ordered split-K reduction (the swap backend shares it without the fused GEMM)."""
     n = query.out_features
-    pdl = fused_pdl()
+    pdl = fused_pdl(query.num_tokens)
     return _sum_split_partials.warmup(
         torch.float32,
         torch.bfloat16,
