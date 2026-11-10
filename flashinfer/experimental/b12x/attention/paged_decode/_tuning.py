@@ -26,7 +26,12 @@ DESCALE_LAYOUTS = ("tensor", "request", "head")
 
 
 def _consumer_warps(query):
-    return 4 if query.head_dim_vo == 256 else 8
+    # 128/128 heads get 10 consumer warps (2026-11-10): a 16-row verify of a 10-query GQA group is 160
+    # rows, ten 16-row groups, so one CTA holds the whole group and each K/V tile streams once instead
+    # of once per head slice (Ripple-65B on the Max-Q: 32k-token global layer 156 -> 128 us, bitwise).
+    if query.head_dim_vo == 256:
+        return 4
+    return 10 if query.head_dim_vo == 128 else 8
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -160,6 +165,14 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
         split, hs = True, 1
     else:
         split, hs = False, 4
+    if query.causal and query.window_left >= 0 and query.max_batch <= 4:
+        # A small verify batch leaves most SMs idle when each request scans its window in one CTA per
+        # head slice (Ripple: 16 CTAs for a 16-row verify of a full 1024-token window, 52 us); split the
+        # window across CTAs like a full-context layer (18 us). Split partials merge in FP32.
+        split = True
+    if query.causal and 1 in hs_choices:
+        # Whole GQA group per CTA when it fits: K/V stream once per request and KV head.
+        hs = 1
     if hs not in hs_choices:
         hs = min(hs_choices, key=lambda value: abs(value - hs))
     # FP8 stages are half the bytes, so the ring runs deeper.
@@ -214,9 +227,12 @@ def _validate_query(query, device):
 def _parameters(query, device):
     hs = default_config(query, device).head_splits
     # Short synthetic contexts favor head slices that reread KV at long context.
+    # The race runs at a short synthetic context; it must not pick head slices that reread K/V at long
+    # context when the whole group fits one CTA (2026-11-10).
+    choices = (1,) if query.causal and _rows_fit(query, 1) else _head_split_choices(query)
     return ParameterSpace.create(
         TUNING.knobs,
-        values={"head_splits": _head_split_choices(query)},
+        values={"head_splits": choices},
         predicates=(lambda p: _rows_fit(query, p["head_splits"]),),
         efficiency_predicates=(lambda p: p["head_splits"] == hs,),
         autotune_effort=query.autotune_effort,
@@ -244,7 +260,7 @@ TUNING = TuningContract(
     validate_config=validate_config,
     default_config=default_config,
     knobs=(Knob(name="head_splits", values=None, binding=ParameterBinding.COMPILE),),
-    candidate_contract_version=6,
+    candidate_contract_version=1007,
     parameters=_parameters,
     materialize=_materialize,
 )
