@@ -35,6 +35,7 @@ from b12x._lib.intrinsics.atomics import (
 from b12x._lib.intrinsics.conversion import (
     cvt_f32x4_to_e4m3x4,
     pow2_ceil_ue8m0,
+    round_satfinite_bf16_f32,
     ue8m0_to_output_scale,
 )
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
@@ -649,7 +650,7 @@ class P8MixedPartitionKernel:
     """
 
     threads_per_cta = 128
-    shared_words = 2592
+    shared_words = 2624
     cold_threshold = 40
 
     @cute.jit
@@ -706,11 +707,11 @@ class P8MixedPartitionKernel:
                 task_valid_rows[max_tasks - Int32(1)] = Int32(0)
         else:
             s_etb = smem_base
-            s_bkt = smem_base + Int32(2048)
-            s_tlast = smem_base + Int32(4096)
-            s_vr = smem_base + Int32(6144)
-            s_pos = smem_base + Int32(8192)
-            s_total = smem_base + Int32(10240)
+            s_bkt = smem_base + Int32(2064)
+            s_tlast = smem_base + Int32(4128)
+            s_vr = smem_base + Int32(6192)
+            s_pos = smem_base + Int32(8256)
+            s_total = smem_base + Int32(10320)
 
             i = tid
             while i <= num_experts:
@@ -893,40 +894,8 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         # 2-slot K=32 decoded E4M3 B ring [32384..48768 at K4]: 2 * 8,192 B = 16,384 B
         # Epilogue stages one M64 sub-tile at a time inside [4736..41600):
         #   gate FP16 [16,384 B] + up FP16 [16,384 B] + warp_q [8 * 512 = 4,096 B]
-        self.coop_etb_offset = 0
-        self.coop_super_offset = 1552
-        self.coop_eorder_offset = 3104
-        self.coop_task_meta_offset = 4656
-        self.coop_epi_offset = 4736
-        self.coop_stage_start = 4736
-
-        self.coop_stages = 2
-        self.coop_a_bytes = 128 * 64  # 8,192 B
-        self.coop_sf_start = (
-            self.coop_stage_start + self.coop_stages * self.coop_a_bytes
-        )
-        self.coop_sfa_bytes = 128 * 4  # 512 B
-        self.coop_gate_sfb_offset = self.coop_sfa_bytes  # 512 B
-        self.coop_up_sfb_offset = self.coop_gate_sfb_offset + 512  # 1,024 B
-        self.coop_sf_bytes = self.coop_up_sfb_offset + 512  # 1,536 B
-
-        self.coop_raw_b_start = (
-            self.coop_sf_start + self.coop_stages * self.coop_sf_bytes
-        )
-        self.coop_b_proj_bytes = (
-            64 * rate.tile_u32
-        )  # 2,048 B at K4 (`K=32` = 2 K16 rows)
-        self.coop_b_stage_bytes = 2 * self.coop_b_proj_bytes  # 4,096 B (gate + up)
-        self.coop_dec_b_start = self.coop_raw_b_start + 2 * self.coop_b_stage_bytes
-        self.coop_dec_b_slot_bytes = 8192  # 4,096 B gate + 4,096 B up
-        self.coop_warp_q_offset = self.coop_epi_offset + 32768
-        self.coop_shared_bytes = max(
-            self.coop_dec_b_start + 2 * self.coop_dec_b_slot_bytes,
-            self.coop_warp_q_offset + 8 * 512,
-        )
-        self.shared_bytes = self.coop_shared_bytes
-        self.shared_words = (self.shared_bytes + 3) // 4
-        self.trellis_lut_offset = self.shared_bytes
+        self._rate_tile_u32 = int(rate.tile_u32)
+        self._recompute_coop_smem_layout()
         self.mixed_partition_kernel = None
         self.cold_m16_kernel = None
         if self.per_expert_rates and not getattr(self, "p8_down_remainder", False):
@@ -945,6 +914,54 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 trellis_bits=rate,
                 per_expert_rates=True,
             )
+
+    def _recompute_coop_smem_layout(self) -> None:
+        ungated = bool(getattr(self, "p8_ungated", False))
+        large_e = int(getattr(self, "p8_experts", 288)) > 387
+        if ungated or large_e:
+            self.coop_etb_offset = 0
+            self.coop_super_offset = 2064
+            self.coop_eorder_offset = 4128
+            self.coop_task_meta_offset = 6192
+            self.coop_epi_offset = 6400
+            self.coop_stage_start = 6400
+        else:
+            self.coop_etb_offset = 0
+            self.coop_super_offset = 1552
+            self.coop_eorder_offset = 3104
+            self.coop_task_meta_offset = 4656
+            self.coop_epi_offset = 4736
+            self.coop_stage_start = 4736
+        self.coop_stages = 2
+        self.coop_a_bytes = 128 * 64
+        self.coop_sf_start = (
+            self.coop_stage_start + self.coop_stages * self.coop_a_bytes
+        )
+        self.coop_sfa_bytes = 128 * 4
+        self.coop_gate_sfb_offset = self.coop_sfa_bytes
+        self.coop_up_sfb_offset = self.coop_gate_sfb_offset + 512
+        self.coop_sf_bytes = (
+            self.coop_gate_sfb_offset + 512
+            if ungated
+            else self.coop_up_sfb_offset + 512
+        )
+        self.coop_raw_b_start = (
+            self.coop_sf_start + self.coop_stages * self.coop_sf_bytes
+        )
+        self.coop_b_proj_bytes = 64 * int(self._rate_tile_u32)
+        self.coop_b_stage_bytes = (
+            self.coop_b_proj_bytes if ungated else 2 * self.coop_b_proj_bytes
+        )
+        self.coop_dec_b_start = self.coop_raw_b_start + 2 * self.coop_b_stage_bytes
+        self.coop_dec_b_slot_bytes = 4096 if ungated else 8192
+        self.coop_warp_q_offset = self.coop_epi_offset + (16384 if ungated else 32768)
+        self.coop_shared_bytes = max(
+            self.coop_dec_b_start + 2 * self.coop_dec_b_slot_bytes,
+            self.coop_warp_q_offset + 8 * 512,
+        )
+        self.shared_bytes = self.coop_shared_bytes
+        self.shared_words = (self.shared_bytes + 3) // 4
+        self.trellis_lut_offset = self.shared_bytes
 
     @cute.jit
     def _stage_asfa_slice(
@@ -1026,12 +1043,15 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     get_ptr_as_int64(scale_storage, sf_off),
                     is_vsf,
                 )
-            if h_tid < Int32(32):
+            if h_tid < Int32(32) and (
+                cutlass.const_expr(not getattr(self, "p8_ungated", False))
+                or p_half == Int32(0)
+            ):
                 if cutlass.const_expr(self.csf_inline):
                     sfb_dst = (
                         sf_base
                         + Int32(self.coop_gate_sfb_offset)
-                        + (p_half << Int32(9))
+                        + (Int32(0) if cutlass.const_expr(getattr(self, "p8_ungated", False)) else (p_half << Int32(9)))
                     )
                     csf_expert = ((my_sfb_word_base >> Int64(32)) & Int64(0xFFFF)).to(
                         Int32
@@ -1138,10 +1158,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         dec_p0 = (pair0 << Int32(9)) + lane16
         dec_p1 = (pair1 << Int32(9)) + lane16
 
+        is_ungated = bool(getattr(self, "p8_ungated", False))
         raw_b0_base = smem_base + Int32(self.coop_raw_b_start)
         raw_b1_base = raw_b0_base + Int32(self.coop_b_stage_bytes)
-        my_raw_b0 = raw_b0_base + p_half * Int32(self.coop_b_proj_bytes)
-        my_raw_b1 = raw_b1_base + p_half * Int32(self.coop_b_proj_bytes)
+        my_raw_b0 = raw_b0_base if cutlass.const_expr(is_ungated) else (raw_b0_base + p_half * Int32(self.coop_b_proj_bytes))
+        my_raw_b1 = raw_b1_base if cutlass.const_expr(is_ungated) else (raw_b1_base + p_half * Int32(self.coop_b_proj_bytes))
 
         csf_bounds = None
         csf_vo = None
@@ -1151,7 +1172,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         if cutlass.const_expr(self.csf_inline):
             csf_expert = ((my_sfb_word_base >> Int64(32)) & Int64(0xFFFF)).to(Int32)
             csf_row_group = (my_sfb_word_base >> Int64(48)).to(Int32)
-            csf_sec = Int32(1) - p_half
+            csf_sec = Int32(0) if cutlass.const_expr(is_ungated) else (Int32(1) - p_half)
             csf_src_exp = csf_expert * Int32(self.csf_reader.plane.sections) + csf_sec
             csf_n_chunks = (self.csf_reader.plane.storage.column_groups + 31) // 32
             csf_bounds = cute.make_rmem_tensor(
@@ -1159,7 +1180,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             )
             csf_vo = Int64(0)
             csf_base_word = Uint32(0)
-            if h_tid < Int32(32):
+            if h_tid < Int32(32) and (cutlass.const_expr(not is_ungated) or p_half == Int32(0)):
                 csf_vo = self.csf_reader.plane.group_value_offset(
                     w13_sfb_rp.iterator, coherent=self.csf_reader.coherent
                 )
@@ -1213,16 +1234,17 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             csf_sec,
             csf_row_group,
         )
-        w4a8_stage_trellis_b_tile_fixed_rate(
-            w13_rp,
-            my_raw_b0,
-            my_b_tile_base,
-            tr_k16_stride,
-            tile_u32_const,
-            h_tid,
-            64,
-            2,
-        )
+        if cutlass.const_expr(not is_ungated) or p_half == Int32(0):
+            w4a8_stage_trellis_b_tile_fixed_rate(
+                w13_rp,
+                my_raw_b0,
+                my_b_tile_base,
+                tr_k16_stride,
+                tile_u32_const,
+                h_tid,
+                64,
+                2,
+            )
         cute.arch.cp_async_commit_group()
 
         # Prologue G1: asfa[1](k64=1 if >1) + raw_b[1](k32=1)
@@ -1253,16 +1275,17 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 csf_sec,
                 csf_row_group,
             )
-        w4a8_stage_trellis_b_tile_fixed_rate(
-            w13_rp,
-            my_raw_b1,
-            my_b_tile_base + Int64(2) * Int64(tr_k16_stride),
-            tr_k16_stride,
-            tile_u32_const,
-            h_tid,
-            64,
-            2,
-        )
+        if cutlass.const_expr(not is_ungated) or p_half == Int32(0):
+            w4a8_stage_trellis_b_tile_fixed_rate(
+                w13_rp,
+                my_raw_b1,
+                my_b_tile_base + Int64(2) * Int64(tr_k16_stride),
+                tr_k16_stride,
+                tile_u32_const,
+                h_tid,
+                64,
+                2,
+            )
         cute.arch.cp_async_commit_group()
 
         k64_slice = Int32(0)
@@ -1272,14 +1295,18 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_bar_sync(5, 128)
             if cutlass.const_expr(self.csf_inline):
-                if (k64_slice & Int32(1)) == Int32(0) and h_tid < Int32(32):
+                if (
+                    (k64_slice & Int32(1)) == Int32(0)
+                    and h_tid < Int32(32)
+                    and (cutlass.const_expr(not is_ungated) or p_half == Int32(0))
+                ):
                     k128_cur = k64_slice >> Int32(1)
                     sfb_dst = (
                         smem_base
                         + Int32(self.coop_sf_start)
                         + (k128_cur & Int32(1)) * Int32(self.coop_sf_bytes)
                         + Int32(self.coop_gate_sfb_offset)
-                        + (p_half << Int32(9))
+                        + (Int32(0) if cutlass.const_expr(is_ungated) else (p_half << Int32(9)))
                     )
                     csf_group = (my_sfb_word_base & Int64(0xFFFFFFFF)).to(
                         Int32
@@ -1315,30 +1342,34 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 ga1, gb1, gc1, gd1 = w4a8_trellis_prefetch_pair_u32(
                     raw_b0_base, b1_own, b1_snd, ia, ib
                 )
-                ua0, ub0, uc0, ud0 = w4a8_trellis_prefetch_pair_u32(
-                    raw_b0_base + Int32(self.coop_b_proj_bytes), b0_own, b0_snd, ia, ib
-                )
-                ua1, ub1, uc1, ud1 = w4a8_trellis_prefetch_pair_u32(
-                    raw_b0_base + Int32(self.coop_b_proj_bytes), b1_own, b1_snd, ia, ib
-                )
+                u0_p0, u0_p1, u1_p0, u1_p1 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if cutlass.const_expr(not is_ungated):
+                    ua0, ub0, uc0, ud0 = w4a8_trellis_prefetch_pair_u32(
+                        raw_b0_base + Int32(self.coop_b_proj_bytes), b0_own, b0_snd, ia, ib
+                    )
+                    ua1, ub1, uc1, ud1 = w4a8_trellis_prefetch_pair_u32(
+                        raw_b0_base + Int32(self.coop_b_proj_bytes), b1_own, b1_snd, ia, ib
+                    )
                 g0_p0, g0_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
                     ga0, gb0, gc0, gd0, lane, s2, s2_b, from_hi, rate_code_const
                 )
                 g1_p0, g1_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
                     ga1, gb1, gc1, gd1, lane, s2, s2_b, from_hi, rate_code_const
                 )
-                u0_p0, u0_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
-                    ua0, ub0, uc0, ud0, lane, s2, s2_b, from_hi, rate_code_const
-                )
-                u1_p0, u1_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
-                    ua1, ub1, uc1, ud1, lane, s2, s2_b, from_hi, rate_code_const
-                )
+                if cutlass.const_expr(not is_ungated):
+                    u0_p0, u0_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
+                        ua0, ub0, uc0, ud0, lane, s2, s2_b, from_hi, rate_code_const
+                    )
+                    u1_p0, u1_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
+                        ua1, ub1, uc1, ud1, lane, s2, s2_b, from_hi, rate_code_const
+                    )
                 if k64_slice >= Int32(1):
                     _p8_bar_sync(3, 384)
                 _p8_st_shared_v2_u32(dec0 + dec_p0, g0_p0, g0_p1)
                 _p8_st_shared_v2_u32(dec0 + dec_p1, g1_p0, g1_p1)
-                _p8_st_shared_v2_u32(dec0 + Int32(4096) + dec_p0, u0_p0, u0_p1)
-                _p8_st_shared_v2_u32(dec0 + Int32(4096) + dec_p1, u1_p0, u1_p1)
+                if cutlass.const_expr(not is_ungated):
+                    _p8_st_shared_v2_u32(dec0 + Int32(4096) + dec_p0, u0_p0, u0_p1)
+                    _p8_st_shared_v2_u32(dec0 + Int32(4096) + dec_p1, u1_p0, u1_p1)
             else:
                 if k64_slice >= Int32(1):
                     _p8_bar_sync(3, 384)
@@ -1347,12 +1378,6 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 )
                 ga1, gb1, gc1, gd1 = w4a8_trellis_prefetch_pair_u32(
                     raw_b0_base, b1_own, b1_snd, ia, ib
-                )
-                ua0, ub0, uc0, ud0 = w4a8_trellis_prefetch_pair_u32(
-                    raw_b0_base + Int32(self.coop_b_proj_bytes), b0_own, b0_snd, ia, ib
-                )
-                ua1, ub1, uc1, ud1 = w4a8_trellis_prefetch_pair_u32(
-                    raw_b0_base + Int32(self.coop_b_proj_bytes), b1_own, b1_snd, ia, ib
                 )
                 g0_0, g0_1, g0_2, g0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                     ga0,
@@ -1380,36 +1405,43 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     alphabet=self.trellis_alphabet,
                 )
                 _p8_st_shared_v4_u32(dec0 + dec_p1, g1_0, g1_1, g1_2, g1_3)
-                u0_0, u0_1, u0_2, u0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    ua0,
-                    ub0,
-                    uc0,
-                    ud0,
-                    lane,
-                    s2,
-                    s2_b,
-                    from_hi,
-                    rate_code_const,
-                    alphabet=self.trellis_alphabet,
-                )
-                _p8_st_shared_v4_u32(
-                    dec0 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3
-                )
-                u1_0, u1_1, u1_2, u1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    ua1,
-                    ub1,
-                    uc1,
-                    ud1,
-                    lane,
-                    s2,
-                    s2_b,
-                    from_hi,
-                    rate_code_const,
-                    alphabet=self.trellis_alphabet,
-                )
-                _p8_st_shared_v4_u32(
-                    dec0 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3
-                )
+                if cutlass.const_expr(not is_ungated):
+                    ua0, ub0, uc0, ud0 = w4a8_trellis_prefetch_pair_u32(
+                        raw_b0_base + Int32(self.coop_b_proj_bytes), b0_own, b0_snd, ia, ib
+                    )
+                    ua1, ub1, uc1, ud1 = w4a8_trellis_prefetch_pair_u32(
+                        raw_b0_base + Int32(self.coop_b_proj_bytes), b1_own, b1_snd, ia, ib
+                    )
+                    u0_0, u0_1, u0_2, u0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
+                        ua0,
+                        ub0,
+                        uc0,
+                        ud0,
+                        lane,
+                        s2,
+                        s2_b,
+                        from_hi,
+                        rate_code_const,
+                        alphabet=self.trellis_alphabet,
+                    )
+                    _p8_st_shared_v4_u32(
+                        dec0 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3
+                    )
+                    u1_0, u1_1, u1_2, u1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
+                        ua1,
+                        ub1,
+                        uc1,
+                        ud1,
+                        lane,
+                        s2,
+                        s2_b,
+                        from_hi,
+                        rate_code_const,
+                        alphabet=self.trellis_alphabet,
+                    )
+                    _p8_st_shared_v4_u32(
+                        dec0 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3
+                    )
             _p8_bar_arrive(1, 384)
 
             if k64_slice >= Int32(1):
@@ -1446,17 +1478,18 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         csf_sec,
                         csf_row_group,
                     )
-                w4a8_stage_trellis_b_tile_fixed_rate(
-                    w13_rp,
-                    my_raw_b0,
-                    my_b_tile_base
-                    + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
-                    tr_k16_stride,
-                    tile_u32_const,
-                    h_tid,
-                    64,
-                    2,
-                )
+                if cutlass.const_expr(not is_ungated) or p_half == Int32(0):
+                    w4a8_stage_trellis_b_tile_fixed_rate(
+                        w13_rp,
+                        my_raw_b0,
+                        my_b_tile_base
+                        + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
+                        tr_k16_stride,
+                        tile_u32_const,
+                        h_tid,
+                        64,
+                        2,
+                    )
             cute.arch.cp_async_commit_group()
 
             # --- Sub-slice kb = 1 ---
@@ -1470,12 +1503,15 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             ga1, gb1, gc1, gd1 = w4a8_trellis_prefetch_pair_u32(
                 raw_b1_base, b1_own, b1_snd, ia, ib
             )
-            ua0, ub0, uc0, ud0 = w4a8_trellis_prefetch_pair_u32(
-                raw_b1_base + Int32(self.coop_b_proj_bytes), b0_own, b0_snd, ia, ib
-            )
-            ua1, ub1, uc1, ud1 = w4a8_trellis_prefetch_pair_u32(
-                raw_b1_base + Int32(self.coop_b_proj_bytes), b1_own, b1_snd, ia, ib
-            )
+            ua0, ub0, uc0, ud0 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            ua1, ub1, uc1, ud1 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            if cutlass.const_expr(not is_ungated):
+                ua0, ub0, uc0, ud0 = w4a8_trellis_prefetch_pair_u32(
+                    raw_b1_base + Int32(self.coop_b_proj_bytes), b0_own, b0_snd, ia, ib
+                )
+                ua1, ub1, uc1, ud1 = w4a8_trellis_prefetch_pair_u32(
+                    raw_b1_base + Int32(self.coop_b_proj_bytes), b1_own, b1_snd, ia, ib
+                )
 
             dec1 = smem_base + Int32(self.coop_dec_b_start + self.coop_dec_b_slot_bytes)
             if cutlass.const_expr(
@@ -1496,14 +1532,15 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     ga1, gb1, gc1, gd1, lane, s2, s2_b, from_hi, rate_code_const
                 )
                 _p8_st_shared_v2_u32(dec1 + dec_p1, g1_p0, g1_p1)
-                u0_p0, u0_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
-                    ua0, ub0, uc0, ud0, lane, s2, s2_b, from_hi, rate_code_const
-                )
-                _p8_st_shared_v2_u32(dec1 + Int32(4096) + dec_p0, u0_p0, u0_p1)
-                u1_p0, u1_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
-                    ua1, ub1, uc1, ud1, lane, s2, s2_b, from_hi, rate_code_const
-                )
-                _p8_st_shared_v2_u32(dec1 + Int32(4096) + dec_p1, u1_p0, u1_p1)
+                if cutlass.const_expr(not is_ungated):
+                    u0_p0, u0_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
+                        ua0, ub0, uc0, ud0, lane, s2, s2_b, from_hi, rate_code_const
+                    )
+                    _p8_st_shared_v2_u32(dec1 + Int32(4096) + dec_p0, u0_p0, u0_p1)
+                    u1_p0, u1_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
+                        ua1, ub1, uc1, ud1, lane, s2, s2_b, from_hi, rate_code_const
+                    )
+                    _p8_st_shared_v2_u32(dec1 + Int32(4096) + dec_p1, u1_p0, u1_p1)
             else:
                 g0_0, g0_1, g0_2, g0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                     ga0,
@@ -1531,51 +1568,53 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     alphabet=self.trellis_alphabet,
                 )
                 _p8_st_shared_v4_u32(dec1 + dec_p1, g1_0, g1_1, g1_2, g1_3)
-                u0_0, u0_1, u0_2, u0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    ua0,
-                    ub0,
-                    uc0,
-                    ud0,
-                    lane,
-                    s2,
-                    s2_b,
-                    from_hi,
-                    rate_code_const,
-                    alphabet=self.trellis_alphabet,
-                )
-                _p8_st_shared_v4_u32(
-                    dec1 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3
-                )
-                u1_0, u1_1, u1_2, u1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    ua1,
-                    ub1,
-                    uc1,
-                    ud1,
-                    lane,
-                    s2,
-                    s2_b,
-                    from_hi,
-                    rate_code_const,
-                    alphabet=self.trellis_alphabet,
-                )
-                _p8_st_shared_v4_u32(
-                    dec1 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3
-                )
+                if cutlass.const_expr(not is_ungated):
+                    u0_0, u0_1, u0_2, u0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
+                        ua0,
+                        ub0,
+                        uc0,
+                        ud0,
+                        lane,
+                        s2,
+                        s2_b,
+                        from_hi,
+                        rate_code_const,
+                        alphabet=self.trellis_alphabet,
+                    )
+                    _p8_st_shared_v4_u32(
+                        dec1 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3
+                    )
+                    u1_0, u1_1, u1_2, u1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
+                        ua1,
+                        ub1,
+                        uc1,
+                        ud1,
+                        lane,
+                        s2,
+                        s2_b,
+                        from_hi,
+                        rate_code_const,
+                        alphabet=self.trellis_alphabet,
+                    )
+                    _p8_st_shared_v4_u32(
+                        dec1 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3
+                    )
             _p8_bar_arrive(2, 384)
 
             _p8_bar_sync(5, 128)
             if next_slice < input_k64_tiles:
-                w4a8_stage_trellis_b_tile_fixed_rate(
-                    w13_rp,
-                    my_raw_b1,
-                    my_b_tile_base
-                    + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
-                    tr_k16_stride,
-                    tile_u32_const,
-                    h_tid,
-                    64,
-                    2,
-                )
+                if cutlass.const_expr(not is_ungated) or p_half == Int32(0):
+                    w4a8_stage_trellis_b_tile_fixed_rate(
+                        w13_rp,
+                        my_raw_b1,
+                        my_b_tile_base
+                        + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
+                        tr_k16_stride,
+                        tile_u32_const,
+                        h_tid,
+                        64,
+                        2,
+                    )
             cute.arch.cp_async_commit_group()
 
             k64_slice += Int32(1)
@@ -2022,7 +2061,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         my_sfb_word_base = Int64(0)
         if h_tid < Int32(32):
             if cutlass.const_expr(self.csf_inline):
-                sec_id = Int32(1) - p_half
+                sec_id = Int32(0) if cutlass.const_expr(getattr(self, "p8_ungated", False)) else (Int32(1) - p_half)
                 base_grp = sec_id * Int32(
                     self.csf_reader.plane.storage.groups
                 ) + output_tile * Int32(self.csf_reader.plane.storage.column_groups)
@@ -2032,9 +2071,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     | Int64(base_grp)
                 )
             else:
-                sfb_tile = output_tile + intermediate_tiles
-                if p_half != Int32(0):
-                    sfb_tile = output_tile
+                sfb_tile = output_tile if cutlass.const_expr(getattr(self, "p8_ungated", False)) else (output_tile + intermediate_tiles)
+                if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                    if p_half != Int32(0):
+                        sfb_tile = output_tile
                 my_sfb_word_base = Int64(
                     (expert_idx * packed_w13_tiles + (sfb_tile >> Int32(1)))
                     * input_k128_tiles
@@ -2054,7 +2094,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 )
             expert_u = cute.arch.make_warp_uniform(expert_idx)
             rate_code = cute.arch.make_warp_uniform(expert_rate[expert_u].to(Int32))
-            my_stream_base = expert_base[(expert_u << Int32(1)) + p_half].to(Int64)
+            my_stream_base = (
+                expert_base[expert_u].to(Int64)
+                if cutlass.const_expr(getattr(self, "p8_ungated", False))
+                else expert_base[(expert_u << Int32(1)) + p_half].to(Int64)
+            )
             if rate_code == Int32(0):
                 my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(
                     16
@@ -2354,12 +2398,15 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     get_ptr_as_int64(scale_storage, sf_off),
                     is_vsf,
                 )
-            if proj_tid < Int32(32):
+            if proj_tid < Int32(32) and (
+                cutlass.const_expr(not getattr(self, "p8_ungated", False))
+                or p_proj == Int32(0)
+            ):
                 if cutlass.const_expr(self.csf_inline):
                     sfb_dst = (
                         sf_base
                         + Int32(self.coop_gate_sfb_offset)
-                        + (p_proj << Int32(9))
+                        + (Int32(0) if cutlass.const_expr(getattr(self, "p8_ungated", False)) else (p_proj << Int32(9)))
                     )
                     csf_expert = ((my_sfb_word_base >> Int64(32)) & Int64(0xFFFF)).to(
                         Int32
@@ -2463,14 +2510,15 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         b1_own = b1 + own_off
         b1_snd = b1 + send_off
         lane16 = lane << Int32(4)
-        my_dec_off = p_proj << Int32(12)
+        is_ungated = bool(getattr(self, "p8_ungated", False))
+        my_dec_off = Int32(0) if cutlass.const_expr(is_ungated) else (p_proj << Int32(12))
         dec_p0 = my_dec_off + (pair0 << Int32(9)) + lane16
         dec_p1 = my_dec_off + (pair1 << Int32(9)) + lane16
 
         raw_b0_base = smem_base + Int32(self.coop_raw_b_start)
         raw_b1_base = raw_b0_base + Int32(self.coop_b_stage_bytes)
-        my_raw_b0 = raw_b0_base + p_proj * Int32(self.coop_b_proj_bytes)
-        my_raw_b1 = raw_b1_base + p_proj * Int32(self.coop_b_proj_bytes)
+        my_raw_b0 = raw_b0_base if cutlass.const_expr(is_ungated) else (raw_b0_base + p_proj * Int32(self.coop_b_proj_bytes))
+        my_raw_b1 = raw_b1_base if cutlass.const_expr(is_ungated) else (raw_b1_base + p_proj * Int32(self.coop_b_proj_bytes))
 
         csf_bounds = None
         csf_vo = None
@@ -2480,7 +2528,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         if cutlass.const_expr(self.csf_inline):
             csf_expert = ((my_sfb_word_base >> Int64(32)) & Int64(0xFFFF)).to(Int32)
             csf_row_group = (my_sfb_word_base >> Int64(48)).to(Int32)
-            csf_sec = Int32(1) - p_proj
+            csf_sec = Int32(0) if cutlass.const_expr(is_ungated) else (Int32(1) - p_proj)
             csf_src_exp = csf_expert * Int32(self.csf_reader.plane.sections) + csf_sec
             csf_n_chunks = (self.csf_reader.plane.storage.column_groups + 31) // 32
             csf_bounds = cute.make_rmem_tensor(
@@ -2488,7 +2536,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             )
             csf_vo = Int64(0)
             csf_base_word = Uint32(0)
-            if proj_tid < Int32(32):
+            if proj_tid < Int32(32) and (cutlass.const_expr(not is_ungated) or p_proj == Int32(0)):
                 csf_vo = self.csf_reader.plane.group_value_offset(
                     w13_sfb_rp.iterator, coherent=self.csf_reader.coherent
                 )
@@ -2542,16 +2590,17 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             csf_sec,
             csf_row_group,
         )
-        w4a8_stage_trellis_b_tile_fixed_rate(
-            w13_rp,
-            my_raw_b0,
-            my_b_tile_base,
-            tr_k16_stride,
-            tile_u32_const,
-            proj_tid,
-            128,
-            2,
-        )
+        if cutlass.const_expr(not is_ungated) or p_proj == Int32(0):
+            w4a8_stage_trellis_b_tile_fixed_rate(
+                w13_rp,
+                my_raw_b0,
+                my_b_tile_base,
+                tr_k16_stride,
+                tile_u32_const,
+                proj_tid,
+                128,
+                2,
+            )
         cute.arch.cp_async_commit_group()
 
         if input_k64_tiles > Int32(1):
@@ -2582,16 +2631,17 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 csf_sec,
                 csf_row_group,
             )
-        w4a8_stage_trellis_b_tile_fixed_rate(
-            w13_rp,
-            my_raw_b1,
-            my_b_tile_base + Int64(2) * Int64(tr_k16_stride),
-            tr_k16_stride,
-            tile_u32_const,
-            proj_tid,
-            128,
-            2,
-        )
+        if cutlass.const_expr(not is_ungated) or p_proj == Int32(0):
+            w4a8_stage_trellis_b_tile_fixed_rate(
+                w13_rp,
+                my_raw_b1,
+                my_b_tile_base + Int64(2) * Int64(tr_k16_stride),
+                tr_k16_stride,
+                tile_u32_const,
+                proj_tid,
+                128,
+                2,
+            )
         cute.arch.cp_async_commit_group()
 
         k64_slice = Int32(0)
@@ -2603,14 +2653,18 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             else:
                 _p8_bar_sync(8, 128)
             if cutlass.const_expr(self.csf_inline):
-                if (k64_slice & Int32(1)) == Int32(0) and proj_tid < Int32(32):
+                if (
+                    (k64_slice & Int32(1)) == Int32(0)
+                    and proj_tid < Int32(32)
+                    and (cutlass.const_expr(not is_ungated) or p_proj == Int32(0))
+                ):
                     k128_cur = k64_slice >> Int32(1)
                     sfb_dst = (
                         smem_base
                         + Int32(self.coop_sf_start)
                         + (k128_cur & Int32(1)) * Int32(self.coop_sf_bytes)
                         + Int32(self.coop_gate_sfb_offset)
-                        + (p_proj << Int32(9))
+                        + (Int32(0) if cutlass.const_expr(is_ungated) else (p_proj << Int32(9)))
                     )
                     csf_group = (my_sfb_word_base & Int64(0xFFFFFFFF)).to(
                         Int32
@@ -2640,57 +2694,61 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     )
                 )
             ):
-                pa0, pb0, pc0, pd0 = w4a8_trellis_prefetch_pair_u32(
-                    my_raw_b0, b0_own, b0_snd, ia, ib
-                )
-                pa1, pb1, pc1, pd1 = w4a8_trellis_prefetch_pair_u32(
-                    my_raw_b0, b1_own, b1_snd, ia, ib
-                )
-                d0_p0, d0_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
-                    pa0, pb0, pc0, pd0, lane, s2, s2_b, from_hi, rate_code_const
-                )
-                d1_p0, d1_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
-                    pa1, pb1, pc1, pd1, lane, s2, s2_b, from_hi, rate_code_const
-                )
+                d0_p0, d0_p1, d1_p0, d1_p1 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if cutlass.const_expr(not is_ungated) or p_proj == Int32(0):
+                    pa0, pb0, pc0, pd0 = w4a8_trellis_prefetch_pair_u32(
+                        my_raw_b0, b0_own, b0_snd, ia, ib
+                    )
+                    pa1, pb1, pc1, pd1 = w4a8_trellis_prefetch_pair_u32(
+                        my_raw_b0, b1_own, b1_snd, ia, ib
+                    )
+                    d0_p0, d0_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
+                        pa0, pb0, pc0, pd0, lane, s2, s2_b, from_hi, rate_code_const
+                    )
+                    d1_p0, d1_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
+                        pa1, pb1, pc1, pd1, lane, s2, s2_b, from_hi, rate_code_const
+                    )
                 if k64_slice >= Int32(1):
                     _p8_bar_sync(3, 384)
-                _p8_st_shared_v2_u32(dec0 + dec_p0, d0_p0, d0_p1)
-                _p8_st_shared_v2_u32(dec0 + dec_p1, d1_p0, d1_p1)
+                if cutlass.const_expr(not is_ungated) or p_proj == Int32(0):
+                    _p8_st_shared_v2_u32(dec0 + dec_p0, d0_p0, d0_p1)
+                    _p8_st_shared_v2_u32(dec0 + dec_p1, d1_p0, d1_p1)
             else:
                 if k64_slice >= Int32(1):
                     _p8_bar_sync(3, 384)
-                pa0, pb0, pc0, pd0 = w4a8_trellis_prefetch_pair_u32(
-                    my_raw_b0, b0_own, b0_snd, ia, ib
-                )
-                pa1, pb1, pc1, pd1 = w4a8_trellis_prefetch_pair_u32(
-                    my_raw_b0, b1_own, b1_snd, ia, ib
-                )
-                d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    pa0,
-                    pb0,
-                    pc0,
-                    pd0,
-                    lane,
-                    s2,
-                    s2_b,
-                    from_hi,
-                    rate_code_const,
-                    alphabet=self.trellis_alphabet,
-                )
-                _p8_st_shared_v4_u32(dec0 + dec_p0, d0_0, d0_1, d0_2, d0_3)
-                d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    pa1,
-                    pb1,
-                    pc1,
-                    pd1,
-                    lane,
-                    s2,
-                    s2_b,
-                    from_hi,
-                    rate_code_const,
-                    alphabet=self.trellis_alphabet,
-                )
-                _p8_st_shared_v4_u32(dec0 + dec_p1, d1_0, d1_1, d1_2, d1_3)
+                if cutlass.const_expr(not is_ungated) or p_proj == Int32(0):
+                    pa0, pb0, pc0, pd0 = w4a8_trellis_prefetch_pair_u32(
+                        my_raw_b0, b0_own, b0_snd, ia, ib
+                    )
+                    pa1, pb1, pc1, pd1 = w4a8_trellis_prefetch_pair_u32(
+                        my_raw_b0, b1_own, b1_snd, ia, ib
+                    )
+                    d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
+                        pa0,
+                        pb0,
+                        pc0,
+                        pd0,
+                        lane,
+                        s2,
+                        s2_b,
+                        from_hi,
+                        rate_code_const,
+                        alphabet=self.trellis_alphabet,
+                    )
+                    _p8_st_shared_v4_u32(dec0 + dec_p0, d0_0, d0_1, d0_2, d0_3)
+                    d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
+                        pa1,
+                        pb1,
+                        pc1,
+                        pd1,
+                        lane,
+                        s2,
+                        s2_b,
+                        from_hi,
+                        rate_code_const,
+                        alphabet=self.trellis_alphabet,
+                    )
+                    _p8_st_shared_v4_u32(dec0 + dec_p1, d1_0, d1_1, d1_2, d1_3)
             _p8_bar_arrive(1, 384)
 
             if k64_slice >= Int32(1):
@@ -2731,17 +2789,18 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         csf_sec,
                         csf_row_group,
                     )
-                w4a8_stage_trellis_b_tile_fixed_rate(
-                    w13_rp,
-                    my_raw_b0,
-                    my_b_tile_base
-                    + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
-                    tr_k16_stride,
-                    tile_u32_const,
-                    proj_tid,
-                    128,
-                    2,
-                )
+                if cutlass.const_expr(not is_ungated) or p_proj == Int32(0):
+                    w4a8_stage_trellis_b_tile_fixed_rate(
+                        w13_rp,
+                        my_raw_b0,
+                        my_b_tile_base
+                        + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
+                        tr_k16_stride,
+                        tile_u32_const,
+                        proj_tid,
+                        128,
+                        2,
+                    )
             cute.arch.cp_async_commit_group()
 
             cute.arch.cp_async_wait_group(1)
@@ -2751,58 +2810,59 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             else:
                 _p8_bar_sync(8, 128)
 
-            pa0, pb0, pc0, pd0 = w4a8_trellis_prefetch_pair_u32(
-                my_raw_b1, b0_own, b0_snd, ia, ib
-            )
-            pa1, pb1, pc1, pd1 = w4a8_trellis_prefetch_pair_u32(
-                my_raw_b1, b1_own, b1_snd, ia, ib
-            )
             dec1 = smem_base + Int32(self.coop_dec_b_start + self.coop_dec_b_slot_bytes)
-            if cutlass.const_expr(
-                bool(self.per_expert_rates)
-                and (
-                    str(self.trellis_alphabet) == "e2m1"
-                    or (
-                        str(self.trellis_alphabet) == "hybrid"
-                        and int(rate_code_const) != 3
+            if cutlass.const_expr(not is_ungated) or p_proj == Int32(0):
+                pa0, pb0, pc0, pd0 = w4a8_trellis_prefetch_pair_u32(
+                    my_raw_b1, b0_own, b0_snd, ia, ib
+                )
+                pa1, pb1, pc1, pd1 = w4a8_trellis_prefetch_pair_u32(
+                    my_raw_b1, b1_own, b1_snd, ia, ib
+                )
+                if cutlass.const_expr(
+                    bool(self.per_expert_rates)
+                    and (
+                        str(self.trellis_alphabet) == "e2m1"
+                        or (
+                            str(self.trellis_alphabet) == "hybrid"
+                            and int(rate_code_const) != 3
+                        )
                     )
-                )
-            ):
-                d0_p0, d0_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
-                    pa0, pb0, pc0, pd0, lane, s2, s2_b, from_hi, rate_code_const
-                )
-                _p8_st_shared_v2_u32(dec1 + dec_p0, d0_p0, d0_p1)
-                d1_p0, d1_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
-                    pa1, pb1, pc1, pd1, lane, s2, s2_b, from_hi, rate_code_const
-                )
-                _p8_st_shared_v2_u32(dec1 + dec_p1, d1_p0, d1_p1)
-            else:
-                d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    pa0,
-                    pb0,
-                    pc0,
-                    pd0,
-                    lane,
-                    s2,
-                    s2_b,
-                    from_hi,
-                    rate_code_const,
-                    alphabet=self.trellis_alphabet,
-                )
-                _p8_st_shared_v4_u32(dec1 + dec_p0, d0_0, d0_1, d0_2, d0_3)
-                d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    pa1,
-                    pb1,
-                    pc1,
-                    pd1,
-                    lane,
-                    s2,
-                    s2_b,
-                    from_hi,
-                    rate_code_const,
-                    alphabet=self.trellis_alphabet,
-                )
-                _p8_st_shared_v4_u32(dec1 + dec_p1, d1_0, d1_1, d1_2, d1_3)
+                ):
+                    d0_p0, d0_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
+                        pa0, pb0, pc0, pd0, lane, s2, s2_b, from_hi, rate_code_const
+                    )
+                    _p8_st_shared_v2_u32(dec1 + dec_p0, d0_p0, d0_p1)
+                    d1_p0, d1_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
+                        pa1, pb1, pc1, pd1, lane, s2, s2_b, from_hi, rate_code_const
+                    )
+                    _p8_st_shared_v2_u32(dec1 + dec_p1, d1_p0, d1_p1)
+                else:
+                    d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
+                        pa0,
+                        pb0,
+                        pc0,
+                        pd0,
+                        lane,
+                        s2,
+                        s2_b,
+                        from_hi,
+                        rate_code_const,
+                        alphabet=self.trellis_alphabet,
+                    )
+                    _p8_st_shared_v4_u32(dec1 + dec_p0, d0_0, d0_1, d0_2, d0_3)
+                    d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
+                        pa1,
+                        pb1,
+                        pc1,
+                        pd1,
+                        lane,
+                        s2,
+                        s2_b,
+                        from_hi,
+                        rate_code_const,
+                        alphabet=self.trellis_alphabet,
+                    )
+                    _p8_st_shared_v4_u32(dec1 + dec_p1, d1_0, d1_1, d1_2, d1_3)
             _p8_bar_arrive(2, 384)
 
             if p_proj == Int32(0):
@@ -2810,17 +2870,18 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             else:
                 _p8_bar_sync(8, 128)
             if next_slice < input_k64_tiles:
-                w4a8_stage_trellis_b_tile_fixed_rate(
-                    w13_rp,
-                    my_raw_b1,
-                    my_b_tile_base
-                    + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
-                    tr_k16_stride,
-                    tile_u32_const,
-                    proj_tid,
-                    128,
-                    2,
-                )
+                if cutlass.const_expr(not is_ungated) or p_proj == Int32(0):
+                    w4a8_stage_trellis_b_tile_fixed_rate(
+                        w13_rp,
+                        my_raw_b1,
+                        my_b_tile_base
+                        + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
+                        tr_k16_stride,
+                        tile_u32_const,
+                        proj_tid,
+                        128,
+                        2,
+                    )
             cute.arch.cp_async_commit_group()
 
             k64_slice += Int32(1)
@@ -3221,7 +3282,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         my_sfb_word_base = Int64(0)
         if proj_tid < Int32(32):
             if cutlass.const_expr(self.csf_inline):
-                sec_id = Int32(1) - p_proj
+                sec_id = Int32(0) if cutlass.const_expr(getattr(self, "p8_ungated", False)) else (Int32(1) - p_proj)
                 base_grp = sec_id * Int32(
                     self.csf_reader.plane.storage.groups
                 ) + output_tile * Int32(self.csf_reader.plane.storage.column_groups)
@@ -3231,9 +3292,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     | Int64(base_grp)
                 )
             else:
-                sfb_tile = output_tile + intermediate_tiles
-                if p_proj != Int32(0):
-                    sfb_tile = output_tile
+                sfb_tile = output_tile if cutlass.const_expr(getattr(self, "p8_ungated", False)) else (output_tile + intermediate_tiles)
+                if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                    if p_proj != Int32(0):
+                        sfb_tile = output_tile
                 my_sfb_word_base = Int64(
                     (expert_idx * packed_w13_tiles + (sfb_tile >> Int32(1)))
                     * input_k128_tiles
@@ -3252,7 +3314,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 )
             expert_u = cute.arch.make_warp_uniform(expert_idx)
             rate_code = cute.arch.make_warp_uniform(expert_rate[expert_u].to(Int32))
-            my_stream_base = expert_base[(expert_u << Int32(1)) + p_proj].to(Int64)
+            my_stream_base = (
+                expert_base[expert_u].to(Int64)
+                if cutlass.const_expr(getattr(self, "p8_ungated", False))
+                else expert_base[(expert_u << Int32(1)) + p_proj].to(Int64)
+            )
             if rate_code == Int32(0):
                 my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(
                     16
@@ -3555,43 +3621,44 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         )
         gf1[0], gf1[1], gf1[2], gf1[3] = r0, r1, r2, r3
 
-        uf0 = up_acc[blk][nt0]
-        r0, r1, r2, r3 = mma_fn(
-            uf0[0],
-            uf0[1],
-            uf0[2],
-            uf0[3],
-            a0,
-            a1,
-            a2,
-            a3,
-            u_lo0,
-            u_lo1,
-            asc,
-            usfb0,
-            bid_a=kb_const,
-            bid_b=kb_const,
-        )
-        uf0[0], uf0[1], uf0[2], uf0[3] = r0, r1, r2, r3
+        if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+            uf0 = up_acc[blk][nt0]
+            r0, r1, r2, r3 = mma_fn(
+                uf0[0],
+                uf0[1],
+                uf0[2],
+                uf0[3],
+                a0,
+                a1,
+                a2,
+                a3,
+                u_lo0,
+                u_lo1,
+                asc,
+                usfb0,
+                bid_a=kb_const,
+                bid_b=kb_const,
+            )
+            uf0[0], uf0[1], uf0[2], uf0[3] = r0, r1, r2, r3
 
-        uf1 = up_acc[blk][nt1]
-        r0, r1, r2, r3 = mma_fn(
-            uf1[0],
-            uf1[1],
-            uf1[2],
-            uf1[3],
-            a0,
-            a1,
-            a2,
-            a3,
-            u_hi0,
-            u_hi1,
-            asc,
-            usfb1,
-            bid_a=kb_const,
-            bid_b=kb_const,
-        )
-        uf1[0], uf1[1], uf1[2], uf1[3] = r0, r1, r2, r3
+            uf1 = up_acc[blk][nt1]
+            r0, r1, r2, r3 = mma_fn(
+                uf1[0],
+                uf1[1],
+                uf1[2],
+                uf1[3],
+                a0,
+                a1,
+                a2,
+                a3,
+                u_hi0,
+                u_hi1,
+                asc,
+                usfb1,
+                bid_a=kb_const,
+                bid_b=kb_const,
+            )
+            uf1[0], uf1[1], uf1[2], uf1[3] = r0, r1, r2, r3
 
     @cute.jit
     def _mma_m64_masked_nt(
@@ -3753,10 +3820,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             dec_ptr0 = dec_b0_u + (ln << Int32(4))
             gsfb0 = ld_shared_u32(sfb_ptr0) >> scale_shift
             gsfb1 = ld_shared_u32(sfb_ptr0 + Int32(32)) >> scale_shift
-            usfb0 = ld_shared_u32(sfb_ptr0 + Int32(512)) >> scale_shift
-            usfb1 = ld_shared_u32(sfb_ptr0 + Int32(544)) >> scale_shift
             g0_0, g0_1, g1_0, g1_1 = _p8_ld_dec_b_pair(dec_ptr0, use_e2m1)
-            u0_0, u0_1, u1_0, u1_1 = _p8_ld_dec_b_pair(dec_ptr0 + Int32(4096), use_e2m1)
+            usfb0, usfb1 = Uint32(0), Uint32(0)
+            u0_0, u0_1, u1_0, u1_1 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                usfb0 = ld_shared_u32(sfb_ptr0 + Int32(512)) >> scale_shift
+                usfb1 = ld_shared_u32(sfb_ptr0 + Int32(544)) >> scale_shift
+                u0_0, u0_1, u1_0, u1_1 = _p8_ld_dec_b_pair(dec_ptr0 + Int32(4096), use_e2m1)
             sfa_ptr0 = sfa_base_u + (ln & Int32(28)) + ((ln & Int32(1)) << Int32(5))
             u_phys0 = ((ln >> Int32(1)) & Int32(1)) ^ ((ln >> Int32(2)) & Int32(3))
             a_ptr0 = (
@@ -3794,10 +3864,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             dec_ptr0 = dec_b0_u + (ln << Int32(4))
             gsfb2 = ld_shared_u32(sfb_ptr0 + Int32(64)) >> scale_shift
             gsfb3 = ld_shared_u32(sfb_ptr0 + Int32(96)) >> scale_shift
-            usfb2 = ld_shared_u32(sfb_ptr0 + Int32(576)) >> scale_shift
-            usfb3 = ld_shared_u32(sfb_ptr0 + Int32(608)) >> scale_shift
             g2_0, g2_1, g3_0, g3_1 = _p8_ld_dec_b_pair(dec_ptr0 + Int32(512), use_e2m1)
-            u2_0, u2_1, u3_0, u3_1 = _p8_ld_dec_b_pair(dec_ptr0 + Int32(4608), use_e2m1)
+            usfb2, usfb3 = Uint32(0), Uint32(0)
+            u2_0, u2_1, u3_0, u3_1 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                usfb2 = ld_shared_u32(sfb_ptr0 + Int32(576)) >> scale_shift
+                usfb3 = ld_shared_u32(sfb_ptr0 + Int32(608)) >> scale_shift
+                u2_0, u2_1, u3_0, u3_1 = _p8_ld_dec_b_pair(dec_ptr0 + Int32(4608), use_e2m1)
             sfa_ptr0 = sfa_base_u + (ln & Int32(28)) + ((ln & Int32(1)) << Int32(5))
             u_phys0 = ((ln >> Int32(1)) & Int32(1)) ^ ((ln >> Int32(2)) & Int32(3))
             a_ptr0 = (
@@ -3837,10 +3910,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             dec_ptr1 = dec_b1_u + (ln << Int32(4))
             gsfb0 = ld_shared_u32(sfb_ptr1) >> scale_shift
             gsfb1 = ld_shared_u32(sfb_ptr1 + Int32(32)) >> scale_shift
-            usfb0 = ld_shared_u32(sfb_ptr1 + Int32(512)) >> scale_shift
-            usfb1 = ld_shared_u32(sfb_ptr1 + Int32(544)) >> scale_shift
             g0_0, g0_1, g1_0, g1_1 = _p8_ld_dec_b_pair(dec_ptr1, use_e2m1)
-            u0_0, u0_1, u1_0, u1_1 = _p8_ld_dec_b_pair(dec_ptr1 + Int32(4096), use_e2m1)
+            usfb0, usfb1 = Uint32(0), Uint32(0)
+            u0_0, u0_1, u1_0, u1_1 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                usfb0 = ld_shared_u32(sfb_ptr1 + Int32(512)) >> scale_shift
+                usfb1 = ld_shared_u32(sfb_ptr1 + Int32(544)) >> scale_shift
+                u0_0, u0_1, u1_0, u1_1 = _p8_ld_dec_b_pair(dec_ptr1 + Int32(4096), use_e2m1)
             sfa_ptr1 = sfa_base_u + (ln & Int32(28)) + ((ln & Int32(1)) << Int32(5))
             u_phys1 = (Int32(2) + ((ln >> Int32(1)) & Int32(1))) ^ (
                 (ln >> Int32(2)) & Int32(3)
@@ -3880,10 +3956,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             dec_ptr1 = dec_b1_u + (ln << Int32(4))
             gsfb2 = ld_shared_u32(sfb_ptr1 + Int32(64)) >> scale_shift
             gsfb3 = ld_shared_u32(sfb_ptr1 + Int32(96)) >> scale_shift
-            usfb2 = ld_shared_u32(sfb_ptr1 + Int32(576)) >> scale_shift
-            usfb3 = ld_shared_u32(sfb_ptr1 + Int32(608)) >> scale_shift
             g2_0, g2_1, g3_0, g3_1 = _p8_ld_dec_b_pair(dec_ptr1 + Int32(512), use_e2m1)
-            u2_0, u2_1, u3_0, u3_1 = _p8_ld_dec_b_pair(dec_ptr1 + Int32(4608), use_e2m1)
+            usfb2, usfb3 = Uint32(0), Uint32(0)
+            u2_0, u2_1, u3_0, u3_1 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                usfb2 = ld_shared_u32(sfb_ptr1 + Int32(576)) >> scale_shift
+                usfb3 = ld_shared_u32(sfb_ptr1 + Int32(608)) >> scale_shift
+                u2_0, u2_1, u3_0, u3_1 = _p8_ld_dec_b_pair(dec_ptr1 + Int32(4608), use_e2m1)
             sfa_ptr1 = sfa_base_u + (ln & Int32(28)) + ((ln & Int32(1)) << Int32(5))
             u_phys1 = (Int32(2) + ((ln >> Int32(1)) & Int32(1))) ^ (
                 (ln >> Int32(2)) & Int32(3)
@@ -4043,12 +4122,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                                 alpha_value * gf[0], alpha_value * gf[1]
                             ),
                         )
-                        st_shared_u32(
-                            up_epilogue_base + off_lo,
-                            _p8_pack_f32x2_to_half2(
-                                alpha_value * uf[0], alpha_value * uf[1]
-                            ),
-                        )
+                        if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                            st_shared_u32(
+                                up_epilogue_base + off_lo,
+                                _p8_pack_f32x2_to_half2(
+                                    alpha_value * uf[0], alpha_value * uf[1]
+                                ),
+                            )
                     if local_hi < valid0:
                         off_hi = ((local_hi << Int32(7)) + col) << Int32(1)
                         st_shared_u32(
@@ -4057,12 +4137,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                                 alpha_value * gf[2], alpha_value * gf[3]
                             ),
                         )
-                        st_shared_u32(
-                            up_epilogue_base + off_hi,
-                            _p8_pack_f32x2_to_half2(
-                                alpha_value * uf[2], alpha_value * uf[3]
-                            ),
-                        )
+                        if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                            st_shared_u32(
+                                up_epilogue_base + off_hi,
+                                _p8_pack_f32x2_to_half2(
+                                    alpha_value * uf[2], alpha_value * uf[3]
+                                ),
+                            )
             else:
                 if valid0 > Int32(blk * 16):
                     for nt in cutlass.range_constexpr(4):
@@ -4079,12 +4160,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                                     alpha_value * gf[0], alpha_value * gf[1]
                                 ),
                             )
-                            st_shared_u32(
-                                up_epilogue_base + off_lo,
-                                _p8_pack_f32x2_to_half2(
-                                    alpha_value * uf[0], alpha_value * uf[1]
-                                ),
-                            )
+                            if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                                st_shared_u32(
+                                    up_epilogue_base + off_lo,
+                                    _p8_pack_f32x2_to_half2(
+                                        alpha_value * uf[0], alpha_value * uf[1]
+                                    ),
+                                )
                         if local_hi < valid0:
                             off_hi = ((local_hi << Int32(7)) + col) << Int32(1)
                             st_shared_u32(
@@ -4093,12 +4175,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                                     alpha_value * gf[2], alpha_value * gf[3]
                                 ),
                             )
-                            st_shared_u32(
-                                up_epilogue_base + off_hi,
-                                _p8_pack_f32x2_to_half2(
-                                    alpha_value * uf[2], alpha_value * uf[3]
-                                ),
-                            )
+                            if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                                st_shared_u32(
+                                    up_epilogue_base + off_hi,
+                                    _p8_pack_f32x2_to_half2(
+                                        alpha_value * uf[2], alpha_value * uf[3]
+                                    ),
+                                )
 
     @cute.jit
     def _mma_m16(
@@ -4173,43 +4256,44 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         )
         gf1[0], gf1[1], gf1[2], gf1[3] = g0, g1, g2, g3
 
-        uf0 = up_acc[blk][0]
-        u0, u1, u2, u3 = mma_fn(
-            uf0[0],
-            uf0[1],
-            uf0[2],
-            uf0[3],
-            a0,
-            a1,
-            a2,
-            a3,
-            u_lo0,
-            u_lo1,
-            asc,
-            usfb0,
-            bid_a=kb_const,
-            bid_b=kb_const,
-        )
-        uf0[0], uf0[1], uf0[2], uf0[3] = u0, u1, u2, u3
+        if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+            uf0 = up_acc[blk][0]
+            u0, u1, u2, u3 = mma_fn(
+                uf0[0],
+                uf0[1],
+                uf0[2],
+                uf0[3],
+                a0,
+                a1,
+                a2,
+                a3,
+                u_lo0,
+                u_lo1,
+                asc,
+                usfb0,
+                bid_a=kb_const,
+                bid_b=kb_const,
+            )
+            uf0[0], uf0[1], uf0[2], uf0[3] = u0, u1, u2, u3
 
-        uf1 = up_acc[blk][1]
-        u0, u1, u2, u3 = mma_fn(
-            uf1[0],
-            uf1[1],
-            uf1[2],
-            uf1[3],
-            a0,
-            a1,
-            a2,
-            a3,
-            u_hi0,
-            u_hi1,
-            asc,
-            usfb1,
-            bid_a=kb_const,
-            bid_b=kb_const,
-        )
-        uf1[0], uf1[1], uf1[2], uf1[3] = u0, u1, u2, u3
+            uf1 = up_acc[blk][1]
+            u0, u1, u2, u3 = mma_fn(
+                uf1[0],
+                uf1[1],
+                uf1[2],
+                uf1[3],
+                a0,
+                a1,
+                a2,
+                a3,
+                u_hi0,
+                u_hi1,
+                asc,
+                usfb1,
+                bid_a=kb_const,
+                bid_b=kb_const,
+            )
+            uf1[0], uf1[1], uf1[2], uf1[3] = u0, u1, u2, u3
 
     @cute.jit
     def _mma_m32_pair(
@@ -4286,20 +4370,22 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     epilogue_base + off_lo,
                     _p8_pack_f32x2_to_half2(alpha_value * gf[0], alpha_value * gf[1]),
                 )
-                st_shared_u32(
-                    up_epilogue_base + off_lo,
-                    _p8_pack_f32x2_to_half2(alpha_value * uf[0], alpha_value * uf[1]),
-                )
+                if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                    st_shared_u32(
+                        up_epilogue_base + off_lo,
+                        _p8_pack_f32x2_to_half2(alpha_value * uf[0], alpha_value * uf[1]),
+                    )
             if local_hi < row_limit:
                 off_hi = ((local_hi << Int32(7)) + col) << Int32(1)
                 st_shared_u32(
                     epilogue_base + off_hi,
                     _p8_pack_f32x2_to_half2(alpha_value * gf[2], alpha_value * gf[3]),
                 )
-                st_shared_u32(
-                    up_epilogue_base + off_hi,
-                    _p8_pack_f32x2_to_half2(alpha_value * uf[2], alpha_value * uf[3]),
-                )
+                if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                    st_shared_u32(
+                        up_epilogue_base + off_hi,
+                        _p8_pack_f32x2_to_half2(alpha_value * uf[2], alpha_value * uf[3]),
+                    )
 
     @cute.jit
     def _store_epilogue_m32_pair(
@@ -4328,6 +4414,16 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 int(blk_base_const) + lb,
                 int(local_row_off_const) + lb * 16,
             )
+
+    @cute.jit
+    def _coupled_clamped_relu2(self, x: cutlass.Float32):
+        scale = cutlass.Float32(float(getattr(self, "p8_relu2_clamp_scale", 16.0)))
+        inv_scale = cutlass.Float32(1.0 / float(getattr(self, "p8_relu2_clamp_scale", 16.0)))
+        clamped = round_satfinite_bf16_f32(
+            scale * cute.math.tanh(x * inv_scale, fastmath=False)
+        )
+        relu = fmax_f32(clamped, cutlass.Float32(0.0))
+        return relu * relu
 
     @cute.jit
     def _coupled_act_fast(self, gate: cutlass.Float32, up: cutlass.Float32):
@@ -4384,46 +4480,16 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
         proj_base = epilogue_base + (proj_slot << Int32(14))
 
-        sc_svh_base = (
-            Int32(self.p8_hidden)
-            + expert_idx * Int32(3 * self.p8_intermediate)
-            + proj_slot * Int32(self.p8_intermediate)
-            + output_tile * Int32(128)
-            + atom_col_base
-        )
-        svh0_u0, svh0_u1 = _p8_ld_global_nc_v2_u32(
-            get_ptr_as_int64(scale_component, Int64(sc_svh_base))
-        )
-        svh1_u0, svh1_u1 = _p8_ld_global_nc_v2_u32(
-            get_ptr_as_int64(scale_component, Int64(sc_svh_base + Int32(64)))
-        )
-
+        is_ungated = bool(getattr(self, "p8_ungated", False))
+        inter_vecs = int(getattr(self, "p8_inter_vectors", 2 if is_ungated else 3))
         sign_base = Int32(
-            self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate + self.p8_hidden
+            self.p8_hidden
+            + self.p8_experts * inter_vecs * self.p8_intermediate
+            + self.p8_hidden
         )
-        pre0_elem = sign_base + output_tile * Int32(256) + raw_idx
-        sn_pre0_u0, sn_pre0_u1 = _p8_ld_global_nc_v2_u32(
-            get_ptr_as_int64(scale_component, Int64(pre0_elem))
-        )
-        sn_pre1_u0, sn_pre1_u1 = _p8_ld_global_nc_v2_u32(
-            get_ptr_as_int64(scale_component, Int64(pre0_elem + Int32(128)))
-        )
-
-        post0 = (
-            Int32(2 * self.p8_intermediate)
-            + output_tile * Int32(128)
-            + (lane << Int32(1))
-            + z
-        )
-        sn_post0_0 = self._coupled_sign(scale_component, post0)
-        sn_post0_1 = self._coupled_sign(scale_component, post0 + Int32(1))
-        post1 = post0 + Int32(64)
-        sn_post1_0 = self._coupled_sign(scale_component, post1)
-        sn_post1_1 = self._coupled_sign(scale_component, post1 + Int32(1))
-
         suh_idx = (
-            Int32(self.p8_hidden + 2 * self.p8_intermediate)
-            + expert_idx * Int32(3 * self.p8_intermediate)
+            Int32(self.p8_hidden + (1 if is_ungated else 2) * self.p8_intermediate)
+            + expert_idx * Int32(inter_vecs * self.p8_intermediate)
             + output_tile * Int32(128)
             + raw_idx
         )
@@ -4431,45 +4497,128 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             get_ptr_as_int64(scale_component, Int64(suh_idx))
         )
 
+        if cutlass.const_expr(is_ungated):
+            sc_svh_base = (
+                Int32(self.p8_hidden)
+                + expert_idx * Int32(inter_vecs * self.p8_intermediate)
+                + output_tile * Int32(128)
+                + raw_idx
+            )
+            svh0_u0, svh0_u1 = _p8_ld_global_nc_v2_u32(
+                get_ptr_as_int64(scale_component, Int64(sc_svh_base))
+            )
+            pre0_elem = sign_base + output_tile * Int32(128) + raw_idx
+            sn_pre0_u0, sn_pre0_u1 = _p8_ld_global_nc_v2_u32(
+                get_ptr_as_int64(scale_component, Int64(pre0_elem))
+            )
+            post0_elem = (
+                sign_base
+                + Int32(self.p8_intermediate)
+                + output_tile * Int32(128)
+                + raw_idx
+            )
+            sn_post_u0, sn_post_u1 = _p8_ld_global_nc_v2_u32(
+                get_ptr_as_int64(scale_component, Int64(post0_elem))
+            )
+            svh1_u0, svh1_u1 = Uint32(0), Uint32(0)
+            sn_pre1_u0, sn_pre1_u1 = Uint32(0), Uint32(0)
+            sn_post0_0 = cutlass.Float32(0.0)
+            sn_post0_1 = cutlass.Float32(0.0)
+            sn_post1_0 = cutlass.Float32(0.0)
+            sn_post1_1 = cutlass.Float32(0.0)
+        else:
+            sc_svh_base = (
+                Int32(self.p8_hidden)
+                + expert_idx * Int32(inter_vecs * self.p8_intermediate)
+                + proj_slot * Int32(self.p8_intermediate)
+                + output_tile * Int32(128)
+                + atom_col_base
+            )
+            svh0_u0, svh0_u1 = _p8_ld_global_nc_v2_u32(
+                get_ptr_as_int64(scale_component, Int64(sc_svh_base))
+            )
+            svh1_u0, svh1_u1 = _p8_ld_global_nc_v2_u32(
+                get_ptr_as_int64(scale_component, Int64(sc_svh_base + Int32(64)))
+            )
+            pre0_elem = sign_base + output_tile * Int32(256) + raw_idx
+            sn_pre0_u0, sn_pre0_u1 = _p8_ld_global_nc_v2_u32(
+                get_ptr_as_int64(scale_component, Int64(pre0_elem))
+            )
+            sn_pre1_u0, sn_pre1_u1 = _p8_ld_global_nc_v2_u32(
+                get_ptr_as_int64(scale_component, Int64(pre0_elem + Int32(128)))
+            )
+            post0 = (
+                Int32(2 * self.p8_intermediate)
+                + output_tile * Int32(128)
+                + (lane << Int32(1))
+                + z
+            )
+            sn_post0_0 = self._coupled_sign(scale_component, post0)
+            sn_post0_1 = self._coupled_sign(scale_component, post0 + Int32(1))
+            post1 = post0 + Int32(64)
+            sn_post1_0 = self._coupled_sign(scale_component, post1)
+            sn_post1_1 = self._coupled_sign(scale_component, post1 + Int32(1))
+            sn_post_u0, sn_post_u1 = Uint32(0), Uint32(0)
+
         local_row = warp_u
         while local_row < row_limit_u:
-            addr0 = proj_base + (((local_row << Int32(7)) + atom_col_base) << Int32(1))
-            r0, r1, r2, r3 = _p8_ld_shared_f16x4_to_f32x4(addr0)
-            ln_r = _p8_laneid_dep(_p8_f32_as_u32(r0))
-            p0, p1, p2, p3 = _p8_had128_quad_nopred(r0, r1, r2, r3, ln_r)
-            p0, p1, p2, p3 = _p8_mul_f32x4_by_f16x4(p0, p1, p2, p3, svh0_u0, svh0_u1)
-            p0, p1, p2, p3 = _p8_had128_quad_nopred(p0, p1, p2, p3, ln_r)
-            p0, p1, p2, p3 = _p8_mul_f32x4_by_f16x4(
-                p0, p1, p2, p3, sn_pre0_u0, sn_pre0_u1
-            )
-            act0 = self._coupled_act_fast(p0, p1) * sn_post0_0
-            act1 = self._coupled_act_fast(p2, p3) * sn_post0_1
+            if cutlass.const_expr(is_ungated):
+                addr0 = epilogue_base + (((local_row << Int32(7)) + raw_idx) << Int32(1))
+                r0, r1, r2, r3 = _p8_ld_shared_f16x4_to_f32x4(addr0)
+                ln_r = _p8_laneid_dep(_p8_f32_as_u32(r0))
+                p0, p1, p2, p3 = _p8_had128_quad_nopred(r0, r1, r2, r3, ln_r)
+                p0, p1, p2, p3 = _p8_mul_f32x4_by_f16x4(
+                    p0, p1, p2, p3, svh0_u0, svh0_u1
+                )
+                p0, p1, p2, p3 = _p8_had128_quad_nopred(p0, p1, p2, p3, ln_r)
+                p0, p1, p2, p3 = _p8_mul_f32x4_by_f16x4(
+                    p0, p1, p2, p3, sn_pre0_u0, sn_pre0_u1
+                )
+                a0 = self._coupled_clamped_relu2(p0)
+                a1 = self._coupled_clamped_relu2(p1)
+                a2 = self._coupled_clamped_relu2(p2)
+                a3 = self._coupled_clamped_relu2(p3)
+                a0, a1, a2, a3 = _p8_mul_f32x4_by_f16x4(
+                    a0, a1, a2, a3, sn_post_u0, sn_post_u1
+                )
+            else:
+                addr0 = proj_base + (((local_row << Int32(7)) + atom_col_base) << Int32(1))
+                r0, r1, r2, r3 = _p8_ld_shared_f16x4_to_f32x4(addr0)
+                ln_r = _p8_laneid_dep(_p8_f32_as_u32(r0))
+                p0, p1, p2, p3 = _p8_had128_quad_nopred(r0, r1, r2, r3, ln_r)
+                p0, p1, p2, p3 = _p8_mul_f32x4_by_f16x4(p0, p1, p2, p3, svh0_u0, svh0_u1)
+                p0, p1, p2, p3 = _p8_had128_quad_nopred(p0, p1, p2, p3, ln_r)
+                p0, p1, p2, p3 = _p8_mul_f32x4_by_f16x4(
+                    p0, p1, p2, p3, sn_pre0_u0, sn_pre0_u1
+                )
+                act0 = self._coupled_act_fast(p0, p1) * sn_post0_0
+                act1 = self._coupled_act_fast(p2, p3) * sn_post0_1
 
-            addr1 = addr0 + Int32(128)
-            r4, r5, r6, r7 = _p8_ld_shared_f16x4_to_f32x4(addr1)
-            q0, q1, q2, q3 = _p8_had128_quad_nopred(r4, r5, r6, r7, ln_r)
-            q0, q1, q2, q3 = _p8_mul_f32x4_by_f16x4(q0, q1, q2, q3, svh1_u0, svh1_u1)
-            q0, q1, q2, q3 = _p8_had128_quad_nopred(q0, q1, q2, q3, ln_r)
-            q0, q1, q2, q3 = _p8_mul_f32x4_by_f16x4(
-                q0, q1, q2, q3, sn_pre1_u0, sn_pre1_u1
-            )
-            act2 = self._coupled_act_fast(q0, q1) * sn_post1_0
-            act3 = self._coupled_act_fast(q2, q3) * sn_post1_1
+                addr1 = addr0 + Int32(128)
+                r4, r5, r6, r7 = _p8_ld_shared_f16x4_to_f32x4(addr1)
+                q0, q1, q2, q3 = _p8_had128_quad_nopred(r4, r5, r6, r7, ln_r)
+                q0, q1, q2, q3 = _p8_mul_f32x4_by_f16x4(q0, q1, q2, q3, svh1_u0, svh1_u1)
+                q0, q1, q2, q3 = _p8_had128_quad_nopred(q0, q1, q2, q3, ln_r)
+                q0, q1, q2, q3 = _p8_mul_f32x4_by_f16x4(
+                    q0, q1, q2, q3, sn_pre1_u0, sn_pre1_u1
+                )
+                act2 = self._coupled_act_fast(q0, q1) * sn_post1_0
+                act3 = self._coupled_act_fast(q2, q3) * sn_post1_1
 
-            src0 = (ln_r & Int32(15)) << Int32(1)
-            src1 = src0 + Int32(1)
-            first0 = cute.arch.shuffle_sync(act0, src0)
-            first1 = cute.arch.shuffle_sync(act1, src0)
-            first2 = cute.arch.shuffle_sync(act0, src1)
-            first3 = cute.arch.shuffle_sync(act1, src1)
-            second0 = cute.arch.shuffle_sync(act2, src0)
-            second1 = cute.arch.shuffle_sync(act3, src0)
-            second2 = cute.arch.shuffle_sync(act2, src1)
-            second3 = cute.arch.shuffle_sync(act3, src1)
-            a0 = _p8_sel_f32_ge16(ln_r, second0, first0)
-            a1 = _p8_sel_f32_ge16(ln_r, second1, first1)
-            a2 = _p8_sel_f32_ge16(ln_r, second2, first2)
-            a3 = _p8_sel_f32_ge16(ln_r, second3, first3)
+                src0 = (ln_r & Int32(15)) << Int32(1)
+                src1 = src0 + Int32(1)
+                first0 = cute.arch.shuffle_sync(act0, src0)
+                first1 = cute.arch.shuffle_sync(act1, src0)
+                first2 = cute.arch.shuffle_sync(act0, src1)
+                first3 = cute.arch.shuffle_sync(act1, src1)
+                second0 = cute.arch.shuffle_sync(act2, src0)
+                second1 = cute.arch.shuffle_sync(act3, src0)
+                second2 = cute.arch.shuffle_sync(act2, src1)
+                second3 = cute.arch.shuffle_sync(act3, src1)
+                a0 = _p8_sel_f32_ge16(ln_r, second0, first0)
+                a1 = _p8_sel_f32_ge16(ln_r, second1, first1)
+                a2 = _p8_sel_f32_ge16(ln_r, second2, first2)
+                a3 = _p8_sel_f32_ge16(ln_r, second3, first3)
             a0, a1, a2, a3 = _p8_had128_quad_nopred(a0, a1, a2, a3, ln_r)
             a0, a1, a2, a3 = _p8_mul_f32x4_by_f16x4(a0, a1, a2, a3, dsuh_u0, dsuh_u1)
             a0, a1, a2, a3 = _p8_had128_quad_nopred(a0, a1, a2, a3, ln_r)
@@ -4568,12 +4717,15 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             dec_ptr0 = dec_b0_u + (ln << Int32(4))
             gsfb0 = ld_shared_u32(sfb_ptr0) >> scale_shift
             gsfb1 = ld_shared_u32(sfb_ptr0 + Int32(32)) >> scale_shift
-            usfb0 = ld_shared_u32(sfb_ptr0 + Int32(512)) >> scale_shift
-            usfb1 = ld_shared_u32(sfb_ptr0 + Int32(544)) >> scale_shift
             g_lo0, g_lo1, g_hi0, g_hi1 = _p8_ld_dec_b_pair(dec_ptr0, use_e2m1)
-            u_lo0, u_lo1, u_hi0, u_hi1 = _p8_ld_dec_b_pair(
-                dec_ptr0 + Int32(4096), use_e2m1
-            )
+            usfb0, usfb1 = Uint32(0), Uint32(0)
+            u_lo0, u_lo1, u_hi0, u_hi1 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                usfb0 = ld_shared_u32(sfb_ptr0 + Int32(512)) >> scale_shift
+                usfb1 = ld_shared_u32(sfb_ptr0 + Int32(544)) >> scale_shift
+                u_lo0, u_lo1, u_hi0, u_hi1 = _p8_ld_dec_b_pair(
+                    dec_ptr0 + Int32(4096), use_e2m1
+                )
             sfa_ptr0 = sfa_base_u + (ln & Int32(28)) + ((ln & Int32(1)) << Int32(5))
             u_phys0 = ((ln >> Int32(1)) & Int32(1)) ^ ((ln >> Int32(2)) & Int32(3))
             a_lane_ptr0 = (
@@ -4724,9 +4876,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             ln1 = _p8_laneid()
             dec_ptr1 = dec_b1_u + (ln1 << Int32(4))
             g_lo0, g_lo1, g_hi0, g_hi1 = _p8_ld_dec_b_pair(dec_ptr1, use_e2m1)
-            u_lo0, u_lo1, u_hi0, u_hi1 = _p8_ld_dec_b_pair(
-                dec_ptr1 + Int32(4096), use_e2m1
-            )
+            u_lo0, u_lo1, u_hi0, u_hi1 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            if cutlass.const_expr(not getattr(self, "p8_ungated", False)):
+                u_lo0, u_lo1, u_hi0, u_hi1 = _p8_ld_dec_b_pair(
+                    dec_ptr1 + Int32(4096), use_e2m1
+                )
             a_lane_ptr1 = a_lane_ptr0 ^ Int32(32)
             self._mma_m32_pair(
                 gate_acc,
@@ -5222,6 +5376,15 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             self.cold_m16_kernel.csf_reader = getattr(self, "csf_reader", None)
             self.cold_m16_kernel.trellis_alphabet = str(
                 getattr(self, "trellis_alphabet", "e4m3")
+            )
+            self.cold_m16_kernel.p8_ungated = bool(
+                getattr(self, "p8_ungated", False)
+            )
+            self.cold_m16_kernel.p8_relu2_clamp_scale = float(
+                getattr(self, "p8_relu2_clamp_scale", 16.0)
+            )
+            self.cold_m16_kernel.p8_inter_vectors = int(
+                getattr(self, "p8_inter_vectors", 3)
             )
             self.cold_m16_kernel(
                 packed_a_storage,

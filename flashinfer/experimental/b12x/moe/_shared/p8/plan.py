@@ -61,6 +61,8 @@ class P8ProgramSpec:
     intermediate: int
     topk: int
     swiglu_limit: float
+    activation: str = "silu"
+    relu2_clamp_scale: float | None = None
     full_coupled: bool
     scale_sandwich: bool
     #: Placement and dispatch overrides that select or specialize a program.
@@ -183,6 +185,12 @@ class P8ProgramSpec:
                     f"intermediate >= {P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE} without dx2"
                 )
 
+    @property
+    def is_ungated(self) -> bool:
+        from b12x.moe._shared.kernels.activations import is_gated_moe_activation
+
+        return not is_gated_moe_activation(self.activation)
+
     @classmethod
     def from_options(
         cls,
@@ -195,6 +203,8 @@ class P8ProgramSpec:
         intermediate: int = 512,
         topk: int = 8,
         swiglu_limit: float = 10.0,
+        activation: str = "silu",
+        relu2_clamp_scale: float | None = None,
         full_coupled: bool = True,
         scale_sandwich: bool | None = None,
     ) -> "P8ProgramSpec":
@@ -214,6 +224,8 @@ class P8ProgramSpec:
             intermediate=intermediate,
             topk=topk,
             swiglu_limit=swiglu_limit,
+            activation=activation,
+            relu2_clamp_scale=relu2_clamp_scale,
             full_coupled=full_coupled,
             scale_sandwich=(
                 bool(full_coupled) if scale_sandwich is None else bool(scale_sandwich)

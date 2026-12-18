@@ -45,6 +45,7 @@ from .rates import (
     PAIR_MIX_MULTIPLIER,
     PER_EXPERT_SCHEMA,
     PER_EXPERT_SCHEMA_V2,
+    PER_EXPERT_SCHEMA_V3,
     PER_EXPERT_SCHEMAS,
     RATE_CODE,
     RATE_TILE_U32,
@@ -152,9 +153,9 @@ P8_PROGRAM_FACTORY = __name__ + ":compile_p8_programs"
 #: Compile-cache version of ``glm53.p8.native.tp`` arm programs.
 P8_NATIVE_COMPILE_VERSION = 50
 
-#: Maximum expert count supported by the 388-entry cooperative prefill SMEM
+#: Maximum expert count supported by the 516-entry cooperative prefill SMEM
 #: routing headers (indices ``0..experts`` inclusive).
-P8_MAX_EXPERTS = 387
+P8_MAX_EXPERTS = 512
 
 
 def _validate_p8_program_experts(spec: P8ProgramSpec, *, small_m: bool = False) -> None:
@@ -172,8 +173,15 @@ def _validate_p8_program_experts(spec: P8ProgramSpec, *, small_m: bool = False) 
 def _validate_p8_program_swiglu_limit(
     spec: P8ProgramSpec, *, small_m: bool = False
 ) -> None:
-    """Reject non-10.0 SwiGLU limits for P8 FC1 kernels that hardcode cap 10.0."""
+    """Validate activation cap for P8 FC1 kernels."""
 
+    if spec.is_ungated:
+        if spec.activation != "clamped_relu2":
+            raise ValueError(f"unsupported ungated P8 activation: {spec.activation!r}")
+        scale = spec.relu2_clamp_scale
+        if scale is None or float(scale) <= 0.0:
+            raise ValueError(f"ungated P8 clamped_relu2 requires positive relu2_clamp_scale; got {scale!r}")
+        return
     if (
         spec.full_coupled or spec.scale_sandwich or spec.small_m_scheduler or small_m
     ) and float(spec.swiglu_limit) != 10.0:
@@ -202,7 +210,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
     kernel = P8DynamicKernelBackend(
         16,
         (tile_m, 128),
-        activation="silu",
+        activation=spec.activation,
         quant_recipe="w4a8_trellis",
         w4a8_repacked=True,
         num_topk=spec.topk,
@@ -218,7 +226,8 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         p8_full_coupled=spec.full_coupled,
         share_input_across_experts=materialized,
         deterministic_output=spec.deterministic_output,
-        swiglu_limit=spec.swiglu_limit,
+        swiglu_limit=None if spec.is_ungated else spec.swiglu_limit,
+        relu2_clamp_scale=spec.relu2_clamp_scale if spec.is_ungated else None,
     )
     if spec.p8_down_remainder:
         if not spec.full_coupled:
@@ -253,7 +262,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
                 experts=spec.experts,
                 section_rows=spec.intermediate,
                 columns=spec.hidden // 32,
-                sections=2,
+                sections=1 if spec.is_ungated else 2,
             )
         )
         w2_csf_reader = CsfInlineReader(
@@ -276,10 +285,15 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             _sub.num_topk = spec.topk
             _sub.csf_inline = bool(spec.csf_inline_scales)
             _sub.csf_reader = _reader
+            _sub.p8_ungated = bool(spec.is_ungated)
+            _sub.p8_relu2_clamp_scale = float(spec.relu2_clamp_scale or 16.0)
+            _sub.p8_inter_vectors = 2 if spec.is_ungated else 3
             if spec.full_coupled or spec.scale_sandwich or small_m:
                 _sub.p8_intermediate = spec.intermediate
                 _sub.p8_hidden = spec.hidden
                 _sub.p8_experts = spec.experts
+            if hasattr(_sub, "_recompute_coop_smem_layout"):
+                _sub._recompute_coop_smem_layout()
     if spec.csf_inline_scales and not kernel._supports_csf_inline():
         raise ValueError(
             f"csf_inline_scales=True is unsupported for P8 arm {key} "
@@ -321,7 +335,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         kernel,
         k=spec.hidden,
         n=spec.intermediate,
-        w1_n=2 * spec.intermediate,
+        w1_n=spec.intermediate if spec.is_ungated else 2 * spec.intermediate,
         num_topk=spec.topk,
     )
     if fp16_route:
@@ -331,12 +345,14 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             topk=spec.topk,
             hidden=spec.hidden,
             experts=spec.experts,
+            inter_vectors=2 if spec.is_ungated else 3,
             accumulate_output=False,
         )
         launch._fp16_route_reducer_accum = P8CoupledTopKSumKernel(
             topk=spec.topk,
             hidden=spec.hidden,
             experts=spec.experts,
+            inter_vectors=2 if spec.is_ungated else 3,
             accumulate_output=True,
         )
 
@@ -354,7 +370,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
 
     b_w13_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float4E2M1FN,
-        (2 * spec.intermediate, spec.hidden, spec.experts),
+        (spec.intermediate if spec.is_ungated else 2 * spec.intermediate, spec.hidden, spec.experts),
         stride_order=(1, 0, 2),
         assumed_align=16,
     )
@@ -468,6 +484,8 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             ("codebook", "procedural_npk"),
             ("alphabet", spec.alphabet),
             ("deterministic_output", int(spec.deterministic_output)),
+            ("activation", spec.activation),
+            ("relu2_clamp_scale", repr(float(spec.relu2_clamp_scale or 0.0))),
             (
                 "swiglu_limit",
                 repr(
@@ -527,6 +545,7 @@ def _build_coupled_reducer(spec: P8ProgramSpec, *, accumulate_output: bool = Fal
             topk=spec.topk,
             hidden=spec.hidden,
             experts=spec.experts,
+            inter_vectors=2 if spec.is_ungated else 3,
             accumulate_output=bool(accumulate_output),
         ),
         make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -543,6 +562,7 @@ def _build_coupled_reducer(spec: P8ProgramSpec, *, accumulate_output: bool = Fal
             ("topk", spec.topk),
             ("hidden", spec.hidden),
             ("experts", spec.experts),
+            ("inter_vectors", 2 if spec.is_ungated else 3),
             ("route_dtype", "fp32"),
             ("accumulate_output", int(bool(accumulate_output))),
         ),
@@ -788,8 +808,16 @@ class P8NativeTPMoE:
             metadata = src.metadata() or {}
             schema = metadata.get("schema")
             source_design_sha256 = metadata.get("source_design_sha256")
-            per_expert_v2_schema = schema == PER_EXPERT_SCHEMA_V2
+            per_expert_v3_ungated = schema == PER_EXPERT_SCHEMA_V3
+            per_expert_v2_schema = schema in (PER_EXPERT_SCHEMA_V2, PER_EXPERT_SCHEMA_V3)
             per_expert_schema = schema in PER_EXPERT_SCHEMAS
+            self.is_ungated = bool(per_expert_v3_ungated)
+            self.activation = "clamped_relu2" if self.is_ungated else "silu"
+            self.relu2_clamp_scale = (
+                float(metadata.get("relu2_clamp_scale", 16.0))
+                if self.is_ungated
+                else None
+            )
             bits_text = metadata.get("bits", "")
             if per_expert_schema:
                 declared_rate_set = normalize_rate_set(metadata.get("rate_set", ""))
@@ -863,6 +891,7 @@ class P8NativeTPMoE:
                 P8_COUPLED_SCHEMA.replace("tp4", f"tp{self.world_size}"),
                 PER_EXPERT_SCHEMA,
                 PER_EXPERT_SCHEMA_V2,
+                PER_EXPERT_SCHEMA_V3,
             }
             if self.world_size != 4 and not full_coupled_schema:
                 raise RuntimeError(
@@ -935,7 +964,8 @@ class P8NativeTPMoE:
                 w2 = src.get_tensor("w2_trellis")
             w13_csf_raw = None
             w2_csf_raw = None
-            if "w13_scale_csf_base" in src_keys and self.csf_inline_scales:
+            w1_csf_prefix = "w1_scale_csf" if (self.is_ungated and "w1_scale_csf_base" in src_keys) else "w13_scale_csf"
+            if f"{w1_csf_prefix}_base" in src_keys and self.csf_inline_scales:
                 if metadata.get("csf_encoding") not in CSF_ROW_BASE_ACCEPTED:
                     raise RuntimeError(
                         f"unsupported row-base CSF encoding: {metadata.get('csf_encoding')!r}"
@@ -946,10 +976,10 @@ class P8NativeTPMoE:
                     else int(w13.shape[1])
                 )
                 w13_csf_raw = (
-                    src.get_tensor("w13_scale_csf_base"),
-                    src.get_tensor("w13_scale_csf_bitplane"),
-                    src.get_tensor("w13_scale_csf_exceptions"),
-                    src.get_tensor("w13_scale_csf_exc_index"),
+                    src.get_tensor(f"{w1_csf_prefix}_base"),
+                    src.get_tensor(f"{w1_csf_prefix}_bitplane"),
+                    src.get_tensor(f"{w1_csf_prefix}_exceptions"),
+                    src.get_tensor(f"{w1_csf_prefix}_exc_index"),
                 )
                 w2_csf_raw = (
                     src.get_tensor("w2_scale_csf_base"),
@@ -957,11 +987,12 @@ class P8NativeTPMoE:
                     src.get_tensor("w2_scale_csf_exceptions"),
                     src.get_tensor("w2_scale_csf_exc_index"),
                 )
+                w1_rows_expected = intermediate if self.is_ungated else 2 * intermediate
                 for sname, csf_raw, sshape in (
                     (
-                        "w13_scale_ue8m0",
+                        "w1_scale_ue8m0" if self.is_ungated else "w13_scale_ue8m0",
                         w13_csf_raw,
-                        (num_e, 2 * intermediate, hidden // 32),
+                        (num_e, w1_rows_expected, hidden // 32),
                     ),
                     (
                         "w2_scale_ue8m0",
@@ -979,14 +1010,15 @@ class P8NativeTPMoE:
                         )
                 w13_scale = None
                 w2_scale = None
-            elif "w13_scale_ue8m0" in src_keys:
+            elif ("w1_scale_ue8m0" if (self.is_ungated and "w1_scale_ue8m0" in src_keys) else "w13_scale_ue8m0") in src_keys:
                 if self.csf_inline_scales:
                     raise RuntimeError(
                         "csf_inline_scales requires row-base CSF weight scale tensors"
                     )
-                w13_scale = src.get_tensor("w13_scale_ue8m0")
+                w1_skey = "w1_scale_ue8m0" if (self.is_ungated and "w1_scale_ue8m0" in src_keys) else "w13_scale_ue8m0"
+                w13_scale = src.get_tensor(w1_skey)
                 w2_scale = src.get_tensor("w2_scale_ue8m0")
-            elif "w13_scale_csf_base" in src_keys:
+            elif f"{w1_csf_prefix}_base" in src_keys:
                 if metadata.get("csf_encoding") not in CSF_ROW_BASE_ACCEPTED:
                     raise RuntimeError(
                         f"unsupported row-base CSF encoding: {metadata.get('csf_encoding')!r}"
@@ -997,11 +1029,11 @@ class P8NativeTPMoE:
                     else int(w13.shape[1])
                 )
                 w13_scale = decode_row_base_csf_plane(
-                    src.get_tensor("w13_scale_csf_base"),
-                    src.get_tensor("w13_scale_csf_bitplane"),
-                    src.get_tensor("w13_scale_csf_exceptions"),
-                    src.get_tensor("w13_scale_csf_exc_index"),
-                    shape=(num_e, 2 * intermediate, hidden // 32),
+                    src.get_tensor(f"{w1_csf_prefix}_base"),
+                    src.get_tensor(f"{w1_csf_prefix}_bitplane"),
+                    src.get_tensor(f"{w1_csf_prefix}_exceptions"),
+                    src.get_tensor(f"{w1_csf_prefix}_exc_index"),
+                    shape=(num_e, intermediate if self.is_ungated else 2 * intermediate, hidden // 32),
                 )
                 w2_scale = decode_row_base_csf_plane(
                     src.get_tensor("w2_scale_csf_base"),
@@ -1034,9 +1066,13 @@ class P8NativeTPMoE:
                 )
             if per_expert_schema and not self.external_stream_pool:
                 w13_banks = {
-                    name: src.get_tensor(f"w13_trellis_{name}")
+                    name: src.get_tensor(
+                        f"w1_trellis_{name}"
+                        if (self.is_ungated and f"w1_trellis_{name}" in src_keys)
+                        else f"w13_trellis_{name}"
+                    )
                     for name in declared_rate_set
-                    if f"w13_trellis_{name}" in src_keys
+                    if (f"w1_trellis_{name}" if (self.is_ungated and f"w1_trellis_{name}" in src_keys) else f"w13_trellis_{name}") in src_keys
                 }
                 w2_banks = {
                     name: src.get_tensor(f"w2_trellis_{name}")
@@ -1080,11 +1116,20 @@ class P8NativeTPMoE:
                         f"per-expert {name} count is {actual}, metadata says {count}"
                     )
                 expected_w13 = (
-                    2,
-                    count,
-                    hidden // 16,
-                    intermediate // 16,
-                    2 * RATE_TILE_U32[name],
+                    (
+                        count,
+                        hidden // 16,
+                        intermediate // 16,
+                        2 * RATE_TILE_U32[name],
+                    )
+                    if self.is_ungated
+                    else (
+                        2,
+                        count,
+                        hidden // 16,
+                        intermediate // 16,
+                        2 * RATE_TILE_U32[name],
+                    )
                 )
                 expected_w2 = (
                     count,
@@ -1109,6 +1154,7 @@ class P8NativeTPMoE:
                         )
                     if count == 0 and (
                         f"w13_trellis_{name}" in src_keys
+                        or (self.is_ungated and f"w1_trellis_{name}" in src_keys)
                         or f"w2_trellis_{name}" in src_keys
                     ):
                         raise RuntimeError(
@@ -1137,7 +1183,8 @@ class P8NativeTPMoE:
             self.per_expert_rates = False
             self.rate_set = (f"k{self.trellis_bits}",)
         if w13_scale is not None:
-            if tuple(w13_scale.shape) != (experts, 2 * intermediate, hidden // 32):
+            w1_rows_s = intermediate if self.is_ungated else 2 * intermediate
+            if tuple(w13_scale.shape) != (experts, w1_rows_s, hidden // 32):
                 raise RuntimeError(
                     f"unexpected W13 scale shape {tuple(w13_scale.shape)}"
                 )
@@ -1170,6 +1217,7 @@ class P8NativeTPMoE:
                     intermediate=intermediate,
                     world_size=self.world_size,
                     expected_assignment_sha256=expected_design_sha256,
+                    ungated=self.is_ungated,
                 )
             else:
                 validator = (
@@ -1258,6 +1306,7 @@ class P8NativeTPMoE:
                     rate_set=self.rate_set,
                     hidden=hidden,
                     intermediate=intermediate,
+                    ungated=self.is_ungated,
                 )
             )
             self.w13_stream = w13_cpu.to(device=self.device).reshape(-1).contiguous()
@@ -1265,8 +1314,12 @@ class P8NativeTPMoE:
             self.expert_rate = copy_to_device_constant(rates_cpu, self.device)
             self.w13_expert_base = copy_to_device_constant(w13_base_cpu, self.device)
             self.w2_expert_base = copy_to_device_constant(w2_base_cpu, self.device)
-            self.w13_expert_base_upload = copy_to_device_constant(
-                w13_base_cpu.transpose(0, 1).reshape(-1), self.device
+            self.w13_expert_base_upload = (
+                self.w13_expert_base
+                if self.is_ungated
+                else copy_to_device_constant(
+                    w13_base_cpu.transpose(0, 1).reshape(-1), self.device
+                )
             )
         else:
             w13_stream_storage = w13.to(device=self.device).contiguous()
@@ -1299,9 +1352,9 @@ class P8NativeTPMoE:
             self.w13_csf_payload = pack_row_base_csf_to_block_payload(
                 *w13_csf_raw,
                 experts=experts,
-                rows=2 * intermediate,
+                rows=intermediate if self.is_ungated else 2 * intermediate,
                 columns=hidden // 32,
-                group_rows=intermediate,
+                group_rows=None if self.is_ungated else intermediate,
                 device=self.device,
             )
             self.w2_csf_payload = pack_row_base_csf_to_block_payload(
@@ -1331,9 +1384,9 @@ class P8NativeTPMoE:
             self.w13_sfb = _e8m0_scale_to_w4a8_sfb_inplace(
                 w13_scale.clone(),
                 weight_E=experts,
-                rows=2 * intermediate,
+                rows=intermediate if self.is_ungated else 2 * intermediate,
                 k_dim=hidden,
-                gated_half_rows=intermediate,
+                gated_half_rows=None if self.is_ungated else intermediate,
             ).reshape(-1)
             self.w2_sfb = _e8m0_scale_to_w4a8_sfb_inplace(
                 w2_scale.clone(),
@@ -1384,9 +1437,12 @@ class P8NativeTPMoE:
                 f"1..{P8_MAX_EXPERTS} experts; got {self.experts}"
             )
         if (
-            self.small_m_scheduler
-            or self.full_coupled
-            or self.scale_component is not None
+            not self.is_ungated
+            and (
+                self.small_m_scheduler
+                or self.full_coupled
+                or self.scale_component is not None
+            )
         ) and self.swiglu_limit != 10.0:
             raise ValueError(
                 "P8 full-coupled, scale-sandwich, and small-M runtimes require swiglu_limit == 10.0; "
@@ -1419,6 +1475,8 @@ class P8NativeTPMoE:
             intermediate=self.intermediate,
             topk=self.topk,
             swiglu_limit=self.swiglu_limit,
+            activation=self.activation,
+            relu2_clamp_scale=self.relu2_clamp_scale,
             full_coupled=self.full_coupled,
             scale_sandwich=self.scale_component is not None,
         )
@@ -1463,9 +1521,11 @@ class P8NativeTPMoE:
             w13_row_bytes = 16
             w2_row_bytes = 16
         else:
-            w13_row_bytes = w13_bytes // (experts * 2 * intermediate)
+            w1_rows = intermediate if getattr(self, "is_ungated", False) else 2 * intermediate
+            w13_row_bytes = w13_bytes // (experts * w1_rows)
             w2_row_bytes = w2_bytes // (experts * hidden)
-        w13_dummy_bytes = experts * 2 * intermediate * w13_row_bytes
+        w1_rows = intermediate if getattr(self, "is_ungated", False) else 2 * intermediate
+        w13_dummy_bytes = experts * w1_rows * w13_row_bytes
         w2_dummy_bytes = experts * hidden * w2_row_bytes
         if w13_dummy_bytes > w13_bytes or w2_dummy_bytes > w2_bytes:
             raise ValueError(
@@ -1476,7 +1536,7 @@ class P8NativeTPMoE:
         w13_dummy = (
             w13_stream.view(torch.uint8)
             .reshape(-1)[:w13_dummy_bytes]
-            .reshape(experts, 2 * intermediate, w13_row_bytes)
+            .reshape(experts, w1_rows, w13_row_bytes)
         )
         w2_dummy = (
             w2_stream.view(torch.uint8)
@@ -1565,7 +1625,7 @@ class P8NativeTPMoE:
             small_m=small_m, materialized=materialized, tile_m=tile_m
         )
         gate_up_suh = self.scale_component_packed[: self.hidden]
-        svh_off = self.hidden + 3 * self.experts * self.intermediate
+        svh_off = self.hidden + (2 if self.is_ungated else 3) * self.experts * self.intermediate
         down_svh = self.scale_component_packed[svh_off : svh_off + self.hidden]
         return {
             "packed_a": packed_a,

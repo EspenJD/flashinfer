@@ -12,7 +12,12 @@ RATE_CODE = {"k2": 0, "p25": 1, "k3": 2, "k4": 3, "k5": 4}
 RATE_TILE_U32 = {"k2": 16, "p25": 20, "k3": 24, "k4": 32, "k5": 40}
 PER_EXPERT_SCHEMA = "glm53-p8-coupled-h512-h128-tp4-rank-per-expert.v1"
 PER_EXPERT_SCHEMA_V2 = "trellismx-p8-coupled-per-expert-rank.v2"
-PER_EXPERT_SCHEMAS = (PER_EXPERT_SCHEMA, PER_EXPERT_SCHEMA_V2)
+PER_EXPERT_SCHEMA_V3 = "trellismx-p8-coupled-per-expert-ungated-rank.v3"
+PER_EXPERT_SCHEMAS = (
+    PER_EXPERT_SCHEMA,
+    PER_EXPERT_SCHEMA_V2,
+    PER_EXPERT_SCHEMA_V3,
+)
 SUPPORTED_ALPHABETS = frozenset({"e4m3", "e2m1", "hybrid"})
 COMPANDER_SCALE_BY_ALPHABET = {"e4m3": 2.0, "e2m1": 1.4, "hybrid": 2.0}
 CSF_ROW_BASE_ENCODING = "ue8m0-row-base-offset1-u32-exceptions.v1"
@@ -260,6 +265,7 @@ def pack_per_expert_streams_cpu(
     rate_set: tuple[str, ...],
     hidden: int,
     intermediate: int,
+    ungated: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack per-expert rate banks into flat int32 streams and per-expert u32 base offsets.
 
@@ -279,7 +285,11 @@ def pack_per_expert_streams_cpu(
     w13_stream = torch.cat(w13_parts).contiguous()
     w2_stream = torch.cat(w2_parts).contiguous()
 
-    w13_base = torch.empty((2, experts), dtype=torch.int64)
+    w13_base = (
+        torch.empty((experts,), dtype=torch.int64)
+        if ungated
+        else torch.empty((2, experts), dtype=torch.int64)
+    )
     w2_base = torch.empty((experts,), dtype=torch.int64)
 
     w13_bank_start = 0
@@ -294,10 +304,13 @@ def pack_per_expert_streams_cpu(
             if int(rates_i32[expert]) != code:
                 continue
             slot = int(slots_i32[expert])
-            w13_base[0, expert] = w13_bank_start + slot * w13_half_expert
-            w13_base[1, expert] = w13_bank_start + (count + slot) * w13_half_expert
+            if ungated:
+                w13_base[expert] = w13_bank_start + slot * w13_half_expert
+            else:
+                w13_base[0, expert] = w13_bank_start + slot * w13_half_expert
+                w13_base[1, expert] = w13_bank_start + (count + slot) * w13_half_expert
             w2_base[expert] = w2_bank_start + slot * w2_expert
-        w13_bank_start += 2 * count * w13_half_expert
+        w13_bank_start += (1 if ungated else 2) * count * w13_half_expert
         w2_bank_start += count * w2_expert
 
     if w13_bank_start != int(w13_stream.numel()) or w2_bank_start != int(
@@ -338,13 +351,13 @@ def per_expert_assignment_sha256(
             .to(device="cpu", dtype=torch.int64)
             .contiguous()
         )
-    elif w13_expert_base.ndim == 1 and int(w13_expert_base.shape[0]) == 2 * experts:
+    elif w13_expert_base.ndim == 1 and int(w13_expert_base.shape[0]) in (experts, 2 * experts):
         w13_flat = (
             w13_expert_base.detach().to(device="cpu", dtype=torch.int64).contiguous()
         )
     else:
         raise ValueError(
-            f"w13_expert_base must have shape {(2, experts)} or {(2 * experts,)}; "
+            f"w13_expert_base must have shape {(2, experts)}, {(2 * experts,)}, or {(experts,)}; "
             f"got {tuple(w13_expert_base.shape)}"
         )
     if (
@@ -863,6 +876,7 @@ __all__ = [
     "PAIR_MIX_MULTIPLIER",
     "PER_EXPERT_SCHEMA",
     "PER_EXPERT_SCHEMA_V2",
+    "PER_EXPERT_SCHEMA_V3",
     "PER_EXPERT_SCHEMAS",
     "RATE_CODE",
     "RATE_TILE_U32",

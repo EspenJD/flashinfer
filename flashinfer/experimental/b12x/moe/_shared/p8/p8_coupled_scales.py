@@ -88,6 +88,7 @@ class P8ScaleSandwich:
     coupled_signs: torch.Tensor | None = None
     full_coupled: bool = False
     transform_sha256: str | None = None
+    ungated: bool = False
 
     @property
     def packed(self) -> torch.Tensor:
@@ -104,13 +105,17 @@ class P8ScaleSandwich:
             )
         ).contiguous()
 
-    def split_intermediate(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        intermediate = self.intermediate_scales.shape[1] // 3
+    def split_intermediate(self) -> tuple[torch.Tensor, ...]:
+        mult = 2 if self.ungated else 3
+        intermediate = self.intermediate_scales.shape[1] // mult
         return self.intermediate_scales.split(intermediate, dim=1)
 
     def split_signs(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self.coupled_signs is None:
             raise RuntimeError("scale-only P8 component has no coupled signs")
+        if self.ungated:
+            intermediate = self.coupled_signs.numel() // 2
+            return self.coupled_signs[:intermediate], self.coupled_signs[intermediate:]
         intermediate = self.coupled_signs.numel() // 3
         return self.coupled_signs[: 2 * intermediate], self.coupled_signs[
             2 * intermediate :
@@ -118,27 +123,33 @@ class P8ScaleSandwich:
 
 
 def packed_boundary_views(
-    packed: torch.Tensor, *, experts: int, hidden: int, intermediate: int
+    packed: torch.Tensor,
+    *,
+    experts: int,
+    hidden: int,
+    intermediate: int,
+    ungated: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Slice ``P8ScaleSandwich.packed`` into ``(gate_up_suh, inter_scales, down_svh, signs)``."""
 
     experts = int(experts)
     hidden = int(hidden)
     intermediate = int(intermediate)
-    expected_len = 2 * hidden + (experts + 1) * 3 * intermediate
+    mult = 2 if ungated else 3
+    expected_len = 2 * hidden + (experts + 1) * mult * intermediate
     flat = packed.detach().contiguous().reshape(-1)
     if flat.dtype != torch.float16 or int(flat.numel()) != expected_len:
         raise ValueError(
             f"packed boundary must be fp16[{expected_len}]; "
             f"got {flat.dtype}{tuple(flat.shape)}"
         )
-    inter_end = hidden + experts * 3 * intermediate
+    inter_end = hidden + experts * mult * intermediate
     signs_start = inter_end + hidden
     return (
         flat[:hidden],
-        flat[hidden:inter_end].reshape(experts, 3 * intermediate),
+        flat[hidden:inter_end].reshape(experts, mult * intermediate),
         flat[inter_end:signs_start],
-        flat[signs_start : signs_start + 3 * intermediate],
+        flat[signs_start : signs_start + mult * intermediate],
     )
 
 
@@ -170,6 +181,7 @@ def rank_local_coupled_signs(
     rank: int,
     world_size: int = 4,
     draw: int = SIGN_DRAW,
+    ungated: bool = False,
 ) -> torch.Tensor:
     """Generate the contiguous atom32 TP slice used by the encoder/runtime."""
 
@@ -177,15 +189,16 @@ def rank_local_coupled_signs(
         raise ValueError("coupled signs require an atom32-aligned valid TP slice")
     global_intermediate = intermediate * world_size
     first_atom = rank * (intermediate // 32)
+    pre_mult = 1 if ungated else 2
     pre_global = qsrt_coupled_signs_reference(
-        2 * global_intermediate, draw=draw, axis=1
+        pre_mult * global_intermediate, draw=draw, axis=1
     )
     post_global = qsrt_coupled_signs_reference(global_intermediate, draw=draw, axis=2)
-    pre_begin = 2 * first_atom * 32
+    pre_begin = pre_mult * first_atom * 32
     post_begin = first_atom * 32
     return torch.cat(
         (
-            pre_global[pre_begin : pre_begin + 2 * intermediate],
+            pre_global[pre_begin : pre_begin + pre_mult * intermediate],
             post_global[post_begin : post_begin + intermediate],
         )
     ).contiguous()
@@ -380,12 +393,18 @@ def validate_coupled_per_expert_v2_component(
     intermediate: int,
     world_size: int = 4,
     expected_assignment_sha256: str | None = None,
+    ungated: bool = False,
 ) -> P8ScaleSandwich:
-    """Fail-closed validation for ``trellismx-p8-coupled-per-expert-rank.v2`` scales."""
+    """Fail-closed validation for v2 (gated) and v3 (ungated) per-expert scales."""
 
-    if metadata.get("schema") != "trellismx-p8-coupled-per-expert-rank.v2":
+    expected_schema = (
+        "trellismx-p8-coupled-per-expert-ungated-rank.v3"
+        if ungated
+        else "trellismx-p8-coupled-per-expert-rank.v2"
+    )
+    if metadata.get("schema") != expected_schema:
         raise RuntimeError(
-            f"unexpected per-expert v2 scale schema: {metadata.get('schema')!r}"
+            f"unexpected per-expert scale schema: {metadata.get('schema')!r} (expected {expected_schema!r})"
         )
     if metadata.get("layer") != str(layer) or metadata.get("rank") != str(rank):
         raise RuntimeError("per-expert v2 layer/rank metadata mismatch")
@@ -404,9 +423,10 @@ def validate_coupled_per_expert_v2_component(
     ):
         raise RuntimeError("per-expert v2 rate_assignment_sha256 mismatch")
 
+    inter_mult = 2 if ungated else 3
     expected_shapes = {
         "gate_up_suh_fp16": (hidden,),
-        "intermediate_scales_fp16": (experts, 3 * intermediate),
+        "intermediate_scales_fp16": (experts, inter_mult * intermediate),
         "down_svh_fp16": (hidden,),
     }
     checked: dict[str, torch.Tensor] = {}
@@ -439,7 +459,11 @@ def validate_coupled_per_expert_v2_component(
             )
         draw = int(unique_draws[0])
     signs = rank_local_coupled_signs(
-        intermediate=intermediate, rank=rank, world_size=world_size, draw=draw
+        intermediate=intermediate,
+        rank=rank,
+        world_size=world_size,
+        draw=draw,
+        ungated=ungated,
     )
     return P8ScaleSandwich(
         gate_up_suh=checked["gate_up_suh_fp16"],
@@ -448,6 +472,7 @@ def validate_coupled_per_expert_v2_component(
         coupled_signs=signs,
         full_coupled=True,
         transform_sha256=assign_sha,
+        ungated=ungated,
     )
 
 

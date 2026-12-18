@@ -540,12 +540,13 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             raise ValueError("coupled P8 prefill FC2 requires M64/N128 physical tiles")
         self.shared_words = (self.shared_bytes + 3) // 4
 
+        # Enlarged to 516 uint32 entries per array (supports E <= 512 + sentinel).
         self.coop_etb_offset = 0
-        self.coop_super_offset = 1552
-        self.coop_eorder_offset = 3104
-        self.coop_task_meta_offset = 4656
-        self.coop_epi_offset = 4864
-        self.coop_asfa_start = 4864
+        self.coop_super_offset = 2064
+        self.coop_eorder_offset = 4128
+        self.coop_task_meta_offset = 6192
+        self.coop_epi_offset = 6400
+        self.coop_asfa_start = 6400
 
         self.coop_asfa_stages = 3
         self.coop_a_bytes = 128 * 64
@@ -5785,7 +5786,12 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             output_col = output_tile * Int32(128) + hcol
             scatter_col = scatter_col_tile * Int32(128) + hcol
             down_svh_base = (
-                Int32(self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate)
+                Int32(
+                    self.p8_hidden
+                    + self.p8_experts
+                    * int(getattr(self, "p8_inter_vectors", 3))
+                    * self.p8_intermediate
+                )
                 + output_col
             )
             svh0 = scale_component[down_svh_base].to(cutlass.Float32)
@@ -5909,7 +5915,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         ).launch(
             grid=(1, 1, grid_z),
             block=[self.coop_threads, 1, 1],
-            min_blocks_per_mp=2,
+            min_blocks_per_mp=1 if self.coop_shared_bytes > 49152 else 2,
             preferred_smem_carveout=100,
             use_pdl=bool(getattr(self, "p8_use_pdl", False)),
             stream=stream,
@@ -5923,6 +5929,9 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             self.cold_m16_kernel.csf_reader = getattr(self, "csf_reader", None)
             self.cold_m16_kernel.trellis_alphabet = str(
                 getattr(self, "trellis_alphabet", "e4m3")
+            )
+            self.cold_m16_kernel.p8_inter_vectors = int(
+                getattr(self, "p8_inter_vectors", 3)
             )
             self.cold_m16_kernel.fp16_route_output = bool(self.fp16_route_output)
             self.cold_m16_kernel(
@@ -6001,7 +6010,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         ).launch(
             grid=(1, 1, grid_z),
             block=[self.coop_threads, 1, 1],
-            min_blocks_per_mp=2,
+            min_blocks_per_mp=1 if self.coop_shared_bytes > 49152 else 2,
             preferred_smem_carveout=100,
             use_pdl=bool(getattr(self, "p8_use_pdl", False)),
             stream=stream,

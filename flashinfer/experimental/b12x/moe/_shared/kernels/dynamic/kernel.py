@@ -437,6 +437,7 @@ class MoEDynamicKernelBackend:
             "w4a8_mx",
             "w4a8_nvfp4",
             "nvfp4",
+            "w4a8_trellis",
         }:
             raise NotImplementedError(
                 f"activation='clamped_relu2' is not supported by {quant_recipe!r} dynamic MoE"
@@ -652,10 +653,9 @@ class MoEDynamicKernelBackend:
                     "monolithic regimes and (64, 128)/(128, 128) for the "
                     "split-materialized phase kernels"
                 )
-            if not is_gated_moe_activation(activation):
+            if not is_gated_moe_activation(activation) and activation != CLAMPED_RELU2:
                 raise ValueError(
-                    "w4a8_trellis requires a gated activation (the trellis "
-                    "activation boundary rotates gate and up jointly)"
+                    "w4a8_trellis requires a gated activation or clamped_relu2"
                 )
         elif trellis_bits is not None:
             raise ValueError("trellis_bits is only valid for w4a8_trellis")
@@ -829,7 +829,7 @@ class MoEDynamicKernelBackend:
             and self.materialize_intermediate
             and share_input_across_experts
             and mma_tiler_mn in {(16, 128), (32, 128)}
-            and activation == "silu"
+            and activation in ("silu", CLAMPED_RELU2)
             and num_topk > 0
             and not self.trellis_intermediate_hadamard
             and not self.trellis_direct_lut
@@ -1119,7 +1119,7 @@ class MoEDynamicKernelBackend:
                 # specialization for non-split activations (notably ReLU2)
                 # instead of rejecting them during otherwise valid
                 # monolithic-kernel construction.
-                activation=(self.activation if _p1_shared else "silu"),
+                activation=(self.activation if (_p1_shared and self.is_gated) else "silu"),
             )
             self.materialized_phase2_kernel = W4A8MaterializedPhase2Kernel(
                 source_tile_m=materialized_source_tile_m,

@@ -277,6 +277,7 @@ class P8CoupledTopKSumKernel:
         topk: int = 8,
         hidden: int = 4096,
         experts: int = 288,
+        inter_vectors: int = 3,
         use_pdl: bool = True,
         accumulate_output: bool = False,
     ):
@@ -288,6 +289,7 @@ class P8CoupledTopKSumKernel:
         self.topk = int(topk)
         self.hidden = int(hidden)
         self.experts = int(experts)
+        self.inter_vectors = int(inter_vectors)
         self.use_pdl = bool(use_pdl)
         self.accumulate_output = bool(accumulate_output)
 
@@ -394,7 +396,7 @@ class P8CoupledTopKSumKernel:
             cute.make_layout(
                 (
                     Int64(self.hidden)
-                    + Int64(self.experts * 3) * Int64(p8_intermediate)
+                    + Int64(self.experts * self.inter_vectors) * Int64(p8_intermediate)
                     + Int64(self.hidden),
                 ),
                 stride=(1,),
@@ -452,7 +454,7 @@ class P8CoupledTopKSumKernel:
             cute.make_layout(
                 (
                     Int64(self.hidden)
-                    + Int64(self.experts * 3) * Int64(p8_intermediate)
+                    + Int64(self.experts * self.inter_vectors) * Int64(p8_intermediate)
                     + Int64(self.hidden),
                 ),
                 stride=(1,),
@@ -582,7 +584,65 @@ class P8CoupledTopKSumKernel:
         a2 = cutlass.Float32(0.0)
         a3 = cutlass.Float32(0.0)
         zero = cutlass.Float32(0.0)
-        if cutlass.const_expr(self.topk == 8):
+        if cutlass.const_expr(self.topk == 10):
+            w0 = self._effective_route_weight(weights, topk_ids, row0)
+            w1 = self._effective_route_weight(weights, topk_ids, row0 + Int64(1))
+            w2 = self._effective_route_weight(weights, topk_ids, row0 + Int64(2))
+            w3 = self._effective_route_weight(weights, topk_ids, row0 + Int64(3))
+            w4 = self._effective_route_weight(weights, topk_ids, row0 + Int64(4))
+            w5 = self._effective_route_weight(weights, topk_ids, row0 + Int64(5))
+            w6 = self._effective_route_weight(weights, topk_ids, row0 + Int64(6))
+            w7 = self._effective_route_weight(weights, topk_ids, row0 + Int64(7))
+            w8 = self._effective_route_weight(weights, topk_ids, row0 + Int64(8))
+            w9 = self._effective_route_weight(weights, topk_ids, row0 + Int64(9))
+            r0_0, r0_1, r0_2, r0_3 = zero, zero, zero, zero
+            if w0 != zero:
+                r0_0, r0_1, r0_2, r0_3 = _p8_ld_global_cs_v4_f32(r_ptr0)
+            r1_0, r1_1, r1_2, r1_3 = zero, zero, zero, zero
+            if w1 != zero:
+                r1_0, r1_1, r1_2, r1_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + r_stride_bytes)
+            r2_0, r2_1, r2_2, r2_3 = zero, zero, zero, zero
+            if w2 != zero:
+                r2_0, r2_1, r2_2, r2_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(2) * r_stride_bytes)
+            r3_0, r3_1, r3_2, r3_3 = zero, zero, zero, zero
+            if w3 != zero:
+                r3_0, r3_1, r3_2, r3_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(3) * r_stride_bytes)
+            r4_0, r4_1, r4_2, r4_3 = zero, zero, zero, zero
+            if w4 != zero:
+                r4_0, r4_1, r4_2, r4_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(4) * r_stride_bytes)
+            r5_0, r5_1, r5_2, r5_3 = zero, zero, zero, zero
+            if w5 != zero:
+                r5_0, r5_1, r5_2, r5_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(5) * r_stride_bytes)
+            r6_0, r6_1, r6_2, r6_3 = zero, zero, zero, zero
+            if w6 != zero:
+                r6_0, r6_1, r6_2, r6_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(6) * r_stride_bytes)
+            r7_0, r7_1, r7_2, r7_3 = zero, zero, zero, zero
+            if w7 != zero:
+                r7_0, r7_1, r7_2, r7_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(7) * r_stride_bytes)
+            r8_0, r8_1, r8_2, r8_3 = zero, zero, zero, zero
+            if w8 != zero:
+                r8_0, r8_1, r8_2, r8_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(8) * r_stride_bytes)
+            r9_0, r9_1, r9_2, r9_3 = zero, zero, zero, zero
+            if w9 != zero:
+                r9_0, r9_1, r9_2, r9_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(9) * r_stride_bytes)
+            for wk, r0, r1, r2, r3 in (
+                (w0, r0_0, r0_1, r0_2, r0_3),
+                (w1, r1_0, r1_1, r1_2, r1_3),
+                (w2, r2_0, r2_1, r2_2, r2_3),
+                (w3, r3_0, r3_1, r3_2, r3_3),
+                (w4, r4_0, r4_1, r4_2, r4_3),
+                (w5, r5_0, r5_1, r5_2, r5_3),
+                (w6, r6_0, r6_1, r6_2, r6_3),
+                (w7, r7_0, r7_1, r7_2, r7_3),
+                (w8, r8_0, r8_1, r8_2, r8_3),
+                (w9, r9_0, r9_1, r9_2, r9_3),
+            ):
+                if wk != zero:
+                    a0 += wk * r0
+                    a1 += wk * r1
+                    a2 += wk * r2
+                    a3 += wk * r3
+        elif cutlass.const_expr(self.topk == 8):
             w0 = self._effective_route_weight(weights, topk_ids, row0)
             w1 = self._effective_route_weight(weights, topk_ids, row0 + Int64(1))
             w2 = self._effective_route_weight(weights, topk_ids, row0 + Int64(2))
@@ -748,7 +808,7 @@ class P8CoupledTopKSumKernel:
         row0 = Int64(token) * Int64(self.topk)
         svh_elem = (
             Int64(self.hidden)
-            + Int64(self.experts * 3) * Int64(p8_intermediate)
+            + Int64(self.experts * self.inter_vectors) * Int64(p8_intermediate)
             + Int64(out_block_col + warp * Int32(128) + (lane << Int32(2)))
         )
         svh0, svh1, svh2, svh3 = _p8_ld_global_nc_f16x4_to_f32x4(
@@ -766,7 +826,83 @@ class P8CoupledTopKSumKernel:
         a3 = cutlass.Float32(0.0)
         zero = cutlass.Float32(0.0)
         z_u32 = Uint32(0)
-        if cutlass.const_expr(self.topk == 8):
+        if cutlass.const_expr(self.topk == 10):
+            w0 = self._effective_route_weight(weights, topk_ids, row0)
+            w1 = self._effective_route_weight(weights, topk_ids, row0 + Int64(1))
+            w2 = self._effective_route_weight(weights, topk_ids, row0 + Int64(2))
+            w3 = self._effective_route_weight(weights, topk_ids, row0 + Int64(3))
+            w4 = self._effective_route_weight(weights, topk_ids, row0 + Int64(4))
+            w5 = self._effective_route_weight(weights, topk_ids, row0 + Int64(5))
+            w6 = self._effective_route_weight(weights, topk_ids, row0 + Int64(6))
+            w7 = self._effective_route_weight(weights, topk_ids, row0 + Int64(7))
+            w8 = self._effective_route_weight(weights, topk_ids, row0 + Int64(8))
+            w9 = self._effective_route_weight(weights, topk_ids, row0 + Int64(9))
+            p0_0, p0_1 = z_u32, z_u32
+            p1_0, p1_1 = z_u32, z_u32
+            p2_0, p2_1 = z_u32, z_u32
+            p3_0, p3_1 = z_u32, z_u32
+            p4_0, p4_1 = z_u32, z_u32
+            p5_0, p5_1 = z_u32, z_u32
+            p6_0, p6_1 = z_u32, z_u32
+            p7_0, p7_1 = z_u32, z_u32
+            p8_0, p8_1 = z_u32, z_u32
+            p9_0, p9_1 = z_u32, z_u32
+            if cutlass.const_expr(l2_resident_const):
+                if w0 != zero:
+                    p0_0, p0_1 = _p8_ld_global_ca_v2_u32(r_ptr0)
+                if w1 != zero:
+                    p1_0, p1_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + r_stride_bytes)
+                if w2 != zero:
+                    p2_0, p2_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(2) * r_stride_bytes)
+                if w3 != zero:
+                    p3_0, p3_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(3) * r_stride_bytes)
+                if w4 != zero:
+                    p4_0, p4_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(4) * r_stride_bytes)
+                if w5 != zero:
+                    p5_0, p5_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(5) * r_stride_bytes)
+                if w6 != zero:
+                    p6_0, p6_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(6) * r_stride_bytes)
+                if w7 != zero:
+                    p7_0, p7_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(7) * r_stride_bytes)
+                if w8 != zero:
+                    p8_0, p8_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(8) * r_stride_bytes)
+                if w9 != zero:
+                    p9_0, p9_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(9) * r_stride_bytes)
+            else:
+                if w0 != zero:
+                    p0_0, p0_1 = _p8_ld_global_cs_v2_u32(r_ptr0)
+                if w1 != zero:
+                    p1_0, p1_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + r_stride_bytes)
+                if w2 != zero:
+                    p2_0, p2_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(2) * r_stride_bytes)
+                if w3 != zero:
+                    p3_0, p3_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(3) * r_stride_bytes)
+                if w4 != zero:
+                    p4_0, p4_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(4) * r_stride_bytes)
+                if w5 != zero:
+                    p5_0, p5_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(5) * r_stride_bytes)
+                if w6 != zero:
+                    p6_0, p6_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(6) * r_stride_bytes)
+                if w7 != zero:
+                    p7_0, p7_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(7) * r_stride_bytes)
+                if w8 != zero:
+                    p8_0, p8_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(8) * r_stride_bytes)
+                if w9 != zero:
+                    p9_0, p9_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(9) * r_stride_bytes)
+            for wk, p0, p1 in (
+                (w0, p0_0, p0_1),
+                (w1, p1_0, p1_1),
+                (w2, p2_0, p2_1),
+                (w3, p3_0, p3_1),
+                (w4, p4_0, p4_1),
+                (w5, p5_0, p5_1),
+                (w6, p6_0, p6_1),
+                (w7, p7_0, p7_1),
+                (w8, p8_0, p8_1),
+                (w9, p9_0, p9_1),
+            ):
+                a0, a1, a2, a3 = self._accum_fp16_route_raw(a0, a1, a2, a3, wk, p0, p1)
+        elif cutlass.const_expr(self.topk == 8):
             w0 = self._effective_route_weight(weights, topk_ids, row0)
             w1 = self._effective_route_weight(weights, topk_ids, row0 + Int64(1))
             w2 = self._effective_route_weight(weights, topk_ids, row0 + Int64(2))

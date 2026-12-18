@@ -161,6 +161,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
     p8_intermediate = 512
     p8_hidden = 4096
     p8_experts = 288
+    p8_inter_vectors = 3
     trellis_alphabet = "e4m3"
     csf_inline = False
     csf_reader = None
@@ -343,7 +344,8 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         """Apply shared down svh after output H128 and before route sum."""
 
         down_svh_base = Int32(
-            self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate
+            self.p8_hidden
+            + self.p8_experts * int(getattr(self, "p8_inter_vectors", 3)) * self.p8_intermediate
         )
         return value * scale_component[down_svh_base + output_col].to(cutlass.Float32)
 

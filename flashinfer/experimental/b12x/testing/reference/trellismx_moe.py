@@ -46,9 +46,11 @@ __all__ = [
     "trellismx_moe_reference",
     "trellismx_input_boundary",
     "trellismx_intermediate_boundary",
+    "trellismx_ungated_intermediate_boundary",
     "trellismx_output_boundary",
     "trellismx_coupled_topk_sum",
     "silu_cap10",
+    "clamped_relu2",
     "quantize_e4m3_ue8m0_k32",
     "decode_trellis_tile",
     "decode_trellis_matrix",
@@ -523,6 +525,39 @@ def trellismx_intermediate_boundary(
             (exponent.squeeze(-1).to(torch.float32) + 127.0).to(torch.uint8).cpu()
         )
     return (payload.to(torch.float32) * scale).reshape_as(down_input)
+
+
+def clamped_relu2(x: torch.Tensor, *, clamp_scale: float = 16.0) -> torch.Tensor:
+    """Exact NemoChonk clamped_relu2(scale): bf16(scale * tanh(x / scale)) -> relu^2."""
+    scale = float(clamp_scale)
+    clamped = (scale * torch.tanh(x.to(torch.float32) / scale)).to(torch.bfloat16)
+    return torch.square(torch.relu(clamped.to(torch.float32)))
+
+
+def trellismx_ungated_intermediate_boundary(
+    fc1_out: torch.Tensor,
+    *,
+    w1_svh: torch.Tensor,
+    down_suh: torch.Tensor,
+    pre_signs: torch.Tensor,
+    post_signs: torch.Tensor,
+    clamp_scale: float = 16.0,
+    quantize: bool = True,
+) -> torch.Tensor:
+    """Ungated per-expert intermediate boundary for clamped_relu2(scale).
+
+    ``H128(fc1) -> *w1_svh -> H128 -> *pre_signs -> clamped_relu2(scale) ->
+    *post_signs -> H128 -> *down_suh -> H128 -> e4m3/ue8m0/k32``.
+    """
+    pre = hadamard_normalized(fc1_out.to(torch.float32), 128, divisor=_P8_SQRT128_F32)
+    pre = hadamard_normalized(pre * w1_svh.to(torch.float32), 128, divisor=_P8_SQRT128_F32)
+    pre = pre * pre_signs.to(torch.float32)
+    act = clamped_relu2(pre, clamp_scale=clamp_scale)
+    act = hadamard_normalized(act * post_signs.to(torch.float32), 128, divisor=_P8_SQRT128_F32)
+    down_in = hadamard_normalized(act * down_suh.to(torch.float32), 128, divisor=_P8_SQRT128_F32)
+    if not quantize:
+        return down_in
+    return quantize_e4m3_ue8m0_k32(down_in)
 
 
 def trellismx_output_boundary(

@@ -950,7 +950,8 @@ class P8GroupedM16PrologueKernel:
     """
 
     threads_per_cta = 128
-    shared_words = 1536
+    # 3 arrays of 516 uint32s each (indices 0..512 inclusive for E<=512 + invalid sentinel).
+    shared_words = 1548
 
     @cute.jit
     def __call__(
@@ -1137,8 +1138,8 @@ class P8GroupedM16PrologueKernel:
             num_routes = Int32(topk_ids.shape[0])
             num_experts = Int32(expert_tile_base.shape[0]) - Int32(1)
             s_count_base = smem_base
-            s_tile_base = smem_base + Int32(2048)
-            s_cursor_base = smem_base + Int32(4096)
+            s_tile_base = smem_base + Int32(2064)
+            s_cursor_base = smem_base + Int32(4128)
             i_init = tid
             while i_init <= num_experts:
                 st_shared_u32(s_count_base + (i_init << Int32(2)), Uint32(0))
@@ -1966,7 +1967,11 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             self.materialized_phase1_kernel.p8_use_pdl = True
             self.materialized_phase2_kernel.p8_grouped_rp2 = True
             self.materialized_phase2_kernel.p8_use_pdl = True
-            n_int = Int32(b_w13.shape[0]) // Int32(2)
+            n_int = (
+                Int32(b_w13.shape[0])
+                if cutlass.const_expr(getattr(self.materialized_phase1_kernel, "p8_ungated", False))
+                else Int32(b_w13.shape[0]) // Int32(2)
+            )
             gate_tile_cnt = (n_int + Int32(self.tile_shape_mnk[1]) - Int32(1)) // Int32(
                 self.tile_shape_mnk[1]
             )
@@ -2061,6 +2066,15 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             self.p8_m16_phase1_kernel.trellis_alphabet = str(
                 getattr(self.materialized_phase1_kernel, "trellis_alphabet", "e4m3")
             )
+            self.p8_m16_phase1_kernel.p8_ungated = bool(
+                getattr(self.materialized_phase1_kernel, "p8_ungated", False)
+            )
+            self.p8_m16_phase1_kernel.p8_relu2_clamp_scale = float(
+                getattr(self.materialized_phase1_kernel, "p8_relu2_clamp_scale", 16.0)
+            )
+            self.p8_m16_phase1_kernel.p8_inter_vectors = int(
+                getattr(self.materialized_phase1_kernel, "p8_inter_vectors", 3)
+            )
             self.p8_m16_phase2_kernel.p8_use_pdl = True
             self.p8_m16_phase2_kernel.p8_intermediate = int(
                 self.materialized_phase2_kernel.p8_intermediate
@@ -2074,10 +2088,17 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             self.p8_m16_phase2_kernel.trellis_alphabet = str(
                 getattr(self.materialized_phase2_kernel, "trellis_alphabet", "e4m3")
             )
+            self.p8_m16_phase2_kernel.p8_inter_vectors = int(
+                getattr(self.materialized_phase2_kernel, "p8_inter_vectors", 3)
+            )
             self.p8_m16_phase2_kernel.fp16_route_output = bool(
                 getattr(self.materialized_phase2_kernel, "fp16_route_output", False)
             )
-            n_int = Int32(b_w13.shape[0]) // Int32(2)
+            n_int = (
+                Int32(b_w13.shape[0])
+                if cutlass.const_expr(getattr(self.materialized_phase1_kernel, "p8_ungated", False))
+                else Int32(b_w13.shape[0]) // Int32(2)
+            )
             gate_tile_cnt = (n_int + Int32(self.tile_shape_mnk[1]) - Int32(1)) // Int32(
                 self.tile_shape_mnk[1]
             )
@@ -2155,7 +2176,11 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 trellis_lut = row_counts
             self.materialized_phase1_kernel.p8_use_pdl = True
             self.materialized_phase2_kernel.p8_use_pdl = True
-            n_int = Int32(b_w13.shape[0]) // Int32(2)
+            n_int = (
+                Int32(b_w13.shape[0])
+                if cutlass.const_expr(getattr(self.materialized_phase1_kernel, "p8_ungated", False))
+                else Int32(b_w13.shape[0]) // Int32(2)
+            )
             gate_tile_cnt = (n_int + Int32(self.tile_shape_mnk[1]) - Int32(1)) // Int32(
                 self.tile_shape_mnk[1]
             )
@@ -2730,7 +2755,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             # materialized path is active.  Use a valid inert specialization for
             # non-split activations (notably ReLU2) instead of rejecting them
             # during otherwise valid monolithic-kernel construction.
-            activation=self.activation if phase1_split else "silu",
+            activation=self.activation if (phase1_split and self.is_gated) else "silu",
             swiglu_limit=self.swiglu_limit if self.has_swiglu_limit else None,
             trellis_codebook=(self.trellis_codebook if phase1_split else "lut_e4m3"),
             trellis_scaled=self.trellis_scaled and phase1_split,
