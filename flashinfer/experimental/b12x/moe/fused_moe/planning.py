@@ -242,19 +242,42 @@ TRELLISMX_SWIGLU_LIMIT = 10.0
 def _validate_trellismx_activation(activation: ActivationSpec) -> None:
     """Reject an activation spec that the TrellisMX arms would not honor.
 
-    The fused boundary kernels, the small-M arm and the P8 runtime take BF16
-    inputs and hard-code silu-cap10, so any other declaration would be planned
-    for one arm and executed differently by another.
+    Gated TrellisMX executes BF16 ``silu-cap10``; ungated v3 TrellisMX P8
+    executes BF16 ``clamped_relu2`` with a positive ``relu2_clamp_scale``.
     """
 
-    if activation.nonlinearity != "silu":
-        raise ValueError(
-            "trellismx executes silu-cap10; got nonlinearity "
-            f"{activation.nonlinearity!r}"
-        )
     if activation.io_dtype != torch.bfloat16:
         raise ValueError(
             f"trellismx executes BF16 activations; got io_dtype {activation.io_dtype}"
+        )
+    if activation.rotation_dtype is not None or activation.a16_max_tokens:
+        raise ValueError(
+            "trellismx has no rotation_dtype or A16 token cutoff; its coupled "
+            "boundary fixes both"
+        )
+    if activation.nonlinearity == CLAMPED_RELU2:
+        if (
+            activation.relu2_clamp_scale is None
+            or float(activation.relu2_clamp_scale) <= 0.0
+        ):
+            raise ValueError(
+                "trellismx clamped_relu2 requires positive relu2_clamp_scale; "
+                f"got {activation.relu2_clamp_scale!r}"
+            )
+        if (
+            activation.swiglu_limit is not None
+            or activation.swiglu_clamp_after_silu
+            or activation.swiglu_alpha not in (None, 1.0)
+            or activation.swiglu_beta not in (None, 0.0)
+        ):
+            raise ValueError(
+                "trellismx clamped_relu2 takes no SwiGLU parameters"
+            )
+        return
+    if activation.nonlinearity != "silu":
+        raise ValueError(
+            "trellismx executes silu-cap10 or clamped_relu2; got nonlinearity "
+            f"{activation.nonlinearity!r}"
         )
     if (
         activation.swiglu_limit is None
@@ -271,11 +294,6 @@ def _validate_trellismx_activation(activation: ActivationSpec) -> None:
         0.0,
     ):
         raise ValueError("trellismx silu takes no swiglu_alpha/swiglu_beta")
-    if activation.rotation_dtype is not None or activation.a16_max_tokens:
-        raise ValueError(
-            "trellismx has no rotation_dtype or A16 token cutoff; its coupled "
-            "boundary fixes both"
-        )
 
 
 def _validate_trellis_runtime(

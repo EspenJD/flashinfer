@@ -989,9 +989,15 @@ def plan_moe_weight_preparation(
             continue
         if spec.quant_mode == "w4a8_mx":
             if source_format in _TRELLIS_SOURCE_FORMATS:
-                if spec.activation not in {"silu", "situ"}:
+                allowed_acts = (
+                    {"silu", "situ", "clamped_relu2"}
+                    if source_format == _TRELLISMX_SOURCE_FORMAT
+                    else {"silu", "situ"}
+                )
+                if spec.activation not in allowed_acts:
                     raise ValueError(
-                        "W4A8-MX trellis preparation currently requires silu or situ"
+                        "W4A8-MX trellis preparation currently requires silu, situ, "
+                        "or clamped_relu2 (trellismx)"
                     )
                 # Trellis payloads stay source-native. ``b12x_trellis``/``exl3``
                 # decode to fully scaled E4M3 with identity weight block

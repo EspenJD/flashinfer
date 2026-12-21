@@ -19093,25 +19093,41 @@ def _validate_trellismx_binding(
         raise ValueError("TrellisMX does not take expert route maps")
     if binding.activation_amax is not None:
         raise NotImplementedError("TrellisMX cannot collect activation amax")
-    if (
-        binding.swiglu_limit is None
-        or float(binding.swiglu_limit) != _TRELLISMX_SWIGLU_LIMIT
-        or binding.swiglu_clamp_after_silu
-    ):
-        raise ValueError(
-            "TrellisMX executes silu-cap10 (SwiGLU limit 10, clamp before SiLU); "
-            f"the binding declares limit={binding.swiglu_limit}, "
-            f"clamp_after_silu={binding.swiglu_clamp_after_silu}"
-        )
-    if binding.swiglu_alpha not in (None, 1.0) or binding.swiglu_beta not in (
-        None,
-        0.0,
-    ):
-        # Plain SiLU gating: no arm (or P8 runtime) applies an alpha/beta.
-        raise ValueError(
-            "TrellisMX silu takes no swiglu_alpha/swiglu_beta; the binding declares "
-            f"alpha={binding.swiglu_alpha}, beta={binding.swiglu_beta}"
-        )
+    if experts.activation == "clamped_relu2":
+        if (
+            binding.relu2_clamp_scale is None
+            or float(binding.relu2_clamp_scale) <= 0.0
+            or binding.swiglu_limit is not None
+            or binding.swiglu_clamp_after_silu
+            or binding.swiglu_alpha not in (None, 1.0)
+            or binding.swiglu_beta not in (None, 0.0)
+        ):
+            raise ValueError(
+                "ungated TrellisMX executes clamped_relu2 with positive relu2_clamp_scale "
+                "and no SwiGLU parameters; "
+                f"got relu2_clamp_scale={binding.relu2_clamp_scale}, "
+                f"swiglu_limit={binding.swiglu_limit}"
+            )
+    else:
+        if (
+            binding.swiglu_limit is None
+            or float(binding.swiglu_limit) != _TRELLISMX_SWIGLU_LIMIT
+            or binding.swiglu_clamp_after_silu
+        ):
+            raise ValueError(
+                "TrellisMX executes silu-cap10 (SwiGLU limit 10, clamp before SiLU); "
+                f"the binding declares limit={binding.swiglu_limit}, "
+                f"clamp_after_silu={binding.swiglu_clamp_after_silu}"
+            )
+        if binding.swiglu_alpha not in (None, 1.0) or binding.swiglu_beta not in (
+            None,
+            0.0,
+        ):
+            # Plain SiLU gating: no arm (or P8 runtime) applies an alpha/beta.
+            raise ValueError(
+                "TrellisMX silu takes no swiglu_alpha/swiglu_beta; the binding declares "
+                f"alpha={binding.swiglu_alpha}, beta={binding.swiglu_beta}"
+            )
     if binding.quant_mode not in (None, "w4a8_mx"):
         raise ValueError(f"TrellisMX runs w4a8_mx; got {binding.quant_mode!r}")
     if binding.output_cast_target is not None:

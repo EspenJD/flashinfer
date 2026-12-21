@@ -37,6 +37,7 @@ from .._shared.p8.rates import (
     PAIR_MIX_MULTIPLIER,
     PER_EXPERT_SCHEMA,
     PER_EXPERT_SCHEMA_V2,
+    PER_EXPERT_SCHEMA_V3,
     PER_EXPERT_SCHEMAS,
     RATE_TILE_U32,
     SUPPORTED_ALPHABETS,
@@ -80,6 +81,8 @@ ALPHABET = "e4m3"
 SCALE_GRID = "ue8m0-k32"
 BOUNDARY = "coupled-h512-h128-suh-svh-v1"
 ACTIVATION = "silu-cap10"
+UNGATED_ACTIVATION = "clamped_relu2"
+UNGATED_RELU2_CLAMP_SCALE = 16.0
 SUPPORTED_BITS = (2, 3, 4)
 SLOT_CHANNELS = 32
 PER_EXPERT_RATES = ("k2", "p25", "k3", "k4")
@@ -207,6 +210,8 @@ class TrellisMxMetadata:
     scale_storage: str | None = None
     per_expert_rates: bool = False
     per_expert_counts: tuple[int, ...] = (0, 0, 0, 0)
+    ungated: bool = False
+    relu2_clamp_scale: float | None = None
 
     @classmethod
     def from_sidecar(
@@ -233,18 +238,45 @@ class TrellisMxMetadata:
         if scale != SCALE_GRID:
             raise ValueError(f"TrellisMX scale must be {SCALE_GRID!r}; got {scale!r}")
         per_expert_v2 = metadata.get("schema") == PER_EXPERT_SCHEMA_V2
+        per_expert_v3 = metadata.get("schema") == PER_EXPERT_SCHEMA_V3
         boundary = _text_field(
-            metadata, "boundary", default=BOUNDARY if per_expert_v2 else None
+            metadata,
+            "boundary",
+            default=BOUNDARY if (per_expert_v2 or per_expert_v3) else None,
         )
         if boundary != BOUNDARY:
             raise ValueError(
                 f"TrellisMX boundary must be {BOUNDARY!r}; got {boundary!r}"
             )
-        activation = _text_field(metadata, "activation", default=ACTIVATION)
-        if activation != ACTIVATION:
-            raise ValueError(
-                f"TrellisMX activation must be {ACTIVATION!r}; got {activation!r}"
+        if per_expert_v3:
+            activation = _text_field(
+                metadata, "activation", default=UNGATED_ACTIVATION
             )
+            if activation != UNGATED_ACTIVATION:
+                raise ValueError(
+                    f"ungated TrellisMX activation must be {UNGATED_ACTIVATION!r}; "
+                    f"got {activation!r}"
+                )
+            raw_clamp = _field(
+                metadata, "relu2_clamp_scale", default=UNGATED_RELU2_CLAMP_SCALE
+            )
+            try:
+                relu2_clamp_scale: float | None = float(str(raw_clamp))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"TrellisMX relu2_clamp_scale must be numeric; got {raw_clamp!r}"
+                ) from exc
+            if not (relu2_clamp_scale > 0.0):
+                raise ValueError(
+                    f"TrellisMX relu2_clamp_scale must be positive; got {relu2_clamp_scale!r}"
+                )
+        else:
+            activation = _text_field(metadata, "activation", default=ACTIVATION)
+            if activation != ACTIVATION:
+                raise ValueError(
+                    f"TrellisMX activation must be {ACTIVATION!r}; got {activation!r}"
+                )
+            relu2_clamp_scale = None
         per_expert_rates = metadata.get("schema") in PER_EXPERT_SCHEMAS
         if per_expert_rates:
             raw_rate_set = str(metadata.get("rate_set", "")).split(",")
@@ -387,6 +419,8 @@ class TrellisMxMetadata:
             scale_storage=None if storage is None else str(storage),
             per_expert_rates=per_expert_rates,
             per_expert_counts=per_expert_counts,
+            ungated=per_expert_v3,
+            relu2_clamp_scale=relu2_clamp_scale,
         )
 
     def config(self) -> TrellisConfig:
@@ -1332,16 +1366,24 @@ def build_trellismx_weights(
 def plan_trellismx(meta: TrellisMxMetadata):
     """Plan one rank-local TrellisMX layer onto the W4A8 trellis recipe.
 
-    The activation is the one the release declares and every TrellisMX arm
-    implements: ``silu-cap10`` with BF16 activations. It is not configurable.
+    Gated releases declare BF16 ``silu-cap10``; ungated v3 releases declare
+    BF16 ``clamped_relu2`` with ``meta.relu2_clamp_scale``.
     """
 
-    activation = ActivationSpec(
-        mode=ActivationMode.A8,
-        nonlinearity="silu",
-        io_dtype=torch.bfloat16,
-        swiglu_limit=TRELLISMX_SWIGLU_LIMIT,
-    )
+    if meta.ungated:
+        activation = ActivationSpec(
+            mode=ActivationMode.A8,
+            nonlinearity=UNGATED_ACTIVATION,
+            io_dtype=torch.bfloat16,
+            relu2_clamp_scale=meta.relu2_clamp_scale,
+        )
+    else:
+        activation = ActivationSpec(
+            mode=ActivationMode.A8,
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+            swiglu_limit=TRELLISMX_SWIGLU_LIMIT,
+        )
     geometry = MoEGeometry(
         num_experts=meta.num_experts,
         hidden_size=meta.hidden_size,
@@ -1417,6 +1459,7 @@ __all__ = [
     "PER_EXPERT_RATES",
     "PER_EXPERT_SCHEMA",
     "PER_EXPERT_SCHEMA_V2",
+    "PER_EXPERT_SCHEMA_V3",
     "build_trellismx_weights",
     "csf_scale_source",
     "decode_csf_scale_plane",
