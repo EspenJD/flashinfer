@@ -36,9 +36,11 @@ from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global_zfill,
     cp_async_u32_shared_global_zfill,
     get_ptr_as_int64,
+    ld_shared_u16_zx,
     ld_shared_v2_u32,
     shared_ptr_to_u32,
     st_global_v4_f32,
+    st_shared_u16,
 )
 from b12x._lib.intrinsics.mma import (
     e2m1x8_to_qmma_e2m1x8,
@@ -540,13 +542,14 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             raise ValueError("coupled P8 prefill FC2 requires M64/N128 physical tiles")
         self.shared_words = (self.shared_bytes + 3) // 4
 
-        # Enlarged to 516 uint32 entries per array (supports E <= 512 + sentinel).
+        # 516 uint16 entries per table (E <= 512 + sentinel, tile indices < 65,536).
+        # As uint32 they pushed the CTA past 48 KiB, which leaves one CTA per SM.
         self.coop_etb_offset = 0
-        self.coop_super_offset = 2064
-        self.coop_eorder_offset = 4128
-        self.coop_task_meta_offset = 6192
-        self.coop_epi_offset = 6400
-        self.coop_asfa_start = 6400
+        self.coop_super_offset = 1032
+        self.coop_eorder_offset = 2064
+        self.coop_task_meta_offset = 3104
+        self.coop_epi_offset = 3328
+        self.coop_asfa_start = 3328
 
         self.coop_asfa_stages = 3
         self.coop_a_bytes = 128 * 64
@@ -6068,8 +6071,8 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             cute.arch.griddepcontrol_wait()
         e_load = tid
         while e_load <= num_experts:
-            st_shared_u32(
-                smem_etb_base + (e_load << Int32(2)),
+            st_shared_u16(
+                smem_etb_base + (e_load << Int32(1)),
                 Uint32(expert_tile_base[e_load].to(Int32)),
             )
             e_load += Int32(192)
@@ -6078,8 +6081,10 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         # Parallel effective M64 tile count per expert (excludes offloaded cold-M16 odd tails)
         e_eff = tid
         while e_eff < num_experts:
-            b0 = Int32(ld_shared_u32(smem_etb_base + (e_eff << Int32(2))))
-            b1 = Int32(ld_shared_u32(smem_etb_base + ((e_eff + Int32(1)) << Int32(2))))
+            b0 = Int32(ld_shared_u16_zx(smem_etb_base + (e_eff << Int32(1))))
+            b1 = Int32(
+                ld_shared_u16_zx(smem_etb_base + ((e_eff + Int32(1)) << Int32(1)))
+            )
             nt = b1 - b0
             if cutlass.const_expr(self.cold_m16_kernel is not None):
                 if nt == Int32(1):
@@ -6138,8 +6143,8 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                             incl = incl + prev
                     excl = incl - match
                     if match != Int32(0):
-                        st_shared_u32(
-                            smem_eorder_base + ((out_pos + excl) << Int32(2)),
+                        st_shared_u16(
+                            smem_eorder_base + ((out_pos + excl) << Int32(1)),
                             Uint32(e_idx),
                         )
                     out_pos = out_pos + cute.arch.shuffle_sync(incl, Int32(31))
@@ -6152,7 +6157,9 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                 pos = p_base + lane
                 c_super = Int32(0)
                 if pos < n_active:
-                    e_ord = Int32(ld_shared_u32(smem_eorder_base + (pos << Int32(2))))
+                    e_ord = Int32(
+                        ld_shared_u16_zx(smem_eorder_base + (pos << Int32(1)))
+                    )
                     n_m64_e = Int32(ld_shared_u32(smem_eff_base + (e_ord << Int32(2))))
                     if cutlass.const_expr(use_m256):
                         if n_m64_e >= Int32(4):
@@ -6169,15 +6176,15 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                         incl = incl + prev
                 excl = incl - c_super
                 if pos < n_active:
-                    st_shared_u32(
-                        smem_super_base + (pos << Int32(2)),
+                    st_shared_u16(
+                        smem_super_base + (pos << Int32(1)),
                         Uint32(run_acc + excl),
                     )
                 run_acc = run_acc + cute.arch.shuffle_sync(incl, Int32(31))
                 p_base += Int32(32)
             if lane == Int32(0):
-                st_shared_u32(
-                    smem_super_base + (n_active << Int32(2)),
+                st_shared_u16(
+                    smem_super_base + (n_active << Int32(1)),
                     Uint32(run_acc),
                 )
                 meta_init = smem_base + Int32(self.coop_task_meta_offset)
@@ -6223,17 +6230,19 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                 sb_eorder = smem_base + Int32(self.coop_eorder_offset)
                 for _bs in cutlass.range_constexpr(10):
                     mid_e = (lo_e + hi_e) >> Int32(1)
-                    mid_val = Int32(ld_shared_u32(sb_super + (mid_e << Int32(2))))
+                    mid_val = Int32(ld_shared_u16_zx(sb_super + (mid_e << Int32(1))))
                     if mid_val <= super_m_tile:
                         lo_e = mid_e
                     else:
                         hi_e = mid_e
-                expert_idx = Int32(ld_shared_u32(sb_eorder + (lo_e << Int32(2))))
-                super_start = Int32(ld_shared_u32(sb_super + (lo_e << Int32(2))))
+                expert_idx = Int32(ld_shared_u16_zx(sb_eorder + (lo_e << Int32(1))))
+                super_start = Int32(ld_shared_u16_zx(sb_super + (lo_e << Int32(1))))
                 local_super = super_m_tile - super_start
-                etb_start = Int32(ld_shared_u32(sb_etb + (expert_idx << Int32(2))))
+                etb_start = Int32(
+                    ld_shared_u16_zx(sb_etb + (expert_idx << Int32(1)))
+                )
                 etb_end = Int32(
-                    ld_shared_u32(sb_etb + ((expert_idx + Int32(1)) << Int32(2)))
+                    ld_shared_u16_zx(sb_etb + ((expert_idx + Int32(1)) << Int32(1)))
                 )
                 inter_t0 = Int32(ld_shared_u32(meta_ptr + Int32(72)))
                 n_m64_cur = etb_end - etb_start

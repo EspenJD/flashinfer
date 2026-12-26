@@ -464,6 +464,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             ("fc2_carveout100_grid564", int(small_m)),
             ("fc2_k5_funnel", int(small_m and spec.rate_set == ("k5",))),
             ("grouped_fc2_grid376", int(not small_m)),
+            ("grouped_fc2_u16_tables", int(not small_m)),
             ("compact_input_storage", int(spec.compact_input_storage and not small_m)),
             ("csf_inline_scales", int(spec.csf_inline_scales)),
             ("fp16_route_output", int(fp16_route)),
