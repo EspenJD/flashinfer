@@ -28,6 +28,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import Int32, Int64, T, Uint32, dsl_user_op
 
 from b12x._lib.intrinsics.atomics import (
+    atomic_add_shared_i32,
     ld_shared_u32,
     st_shared_u32,
     st_shared_v4_f32,
@@ -46,6 +47,7 @@ from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_shared_v2_u32,
     shared_ptr_to_u32,
+    st_global_v4_u32,
     u32_as_f32,
 )
 from b12x._lib.intrinsics.mma import (
@@ -62,6 +64,16 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
     _w4a8_had128_quad,
     _w4a8_stage_trellis_b_tile_rate,
     _w4a8_trellis_lane_geom,
+)
+from b12x.moe._shared.p8.kernels.h128_rows8 import (
+    LANE_COLUMN_XOR,
+    Rows8Ops,
+    finish_rows8,
+    load_pair_scales,
+    load_tile_rows8,
+    quantize_rows8,
+    scale_layouts,
+    tile_byte_xor,
 )
 from b12x.moe._shared.p8.kernels.npk_decode import (
     w4a8_stage_trellis_b_tile_fixed_rate,
@@ -935,6 +947,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             self.coop_task_meta_offset = 6192
             self.coop_epi_offset = 6400
             self.coop_stage_start = 6400
+            self.coop_row_group_offset = 72
         else:
             self.coop_etb_offset = 0
             self.coop_super_offset = 1552
@@ -970,7 +983,8 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         )
         self.coop_shared_bytes = max(
             self.coop_dec_b_start + 2 * self.coop_dec_b_slot_bytes,
-            self.coop_warp_q_offset + (6 if self.fc1_pair else 8) * 512,
+            # The pair layout finishes eight rows per warp in registers.
+            self.coop_warp_q_offset + (0 if self.fc1_pair else 8 * 512),
         )
         self.shared_bytes = self.coop_shared_bytes
         self.shared_words = (self.shared_bytes + 3) // 4
@@ -4260,20 +4274,33 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         )
         ln = _p8_laneid()
         q = ln >> Int32(2)
-        col_base = warp_u * Int32(8 * n_nt) + ((ln & Int32(3)) << Int32(1))
+        row_xor = (q & Int32(3)) << Int32(4)
+        pair_bytes = (ln & Int32(3)) << Int32(2)
+        # One or two row parts of 32 columns, stored as load_tile_rows8 reads them.
+        n_parts = n_nt // 4
+        part_u = cute.arch.make_warp_uniform(warp_u * Int32(n_parts))
         for blk in cutlass.range_constexpr(n_blk):
             if rows > Int32(blk * 16):
                 for nt in cutlass.range_constexpr(n_nt):
                     f = acc[blk][nt]
+                    part = part_u + Int32(nt // 4)
+                    part_xor = (
+                        ((part & Int32(1)) * Int32(tile_byte_xor(1)))
+                        ^ ((part >> Int32(1)) * Int32(tile_byte_xor(2)))
+                    )
+                    column = (
+                        (part << Int32(6))
+                        + (
+                            (Int32((nt % 4) * 16) + pair_bytes)
+                            ^ part_xor
+                            ^ row_xor
+                        )
+                    )
                     for hi in cutlass.range_constexpr(2):
                         row = Int32(blk * 16 + hi * 8) + q
                         if row < rows:
                             st_shared_u32(
-                                epilogue_base
-                                + (
-                                    ((row << Int32(7)) + col_base + Int32(nt * 8))
-                                    << Int32(1)
-                                ),
+                                epilogue_base + (row << Int32(8)) + column,
                                 _p8_pack_f32x2_to_half2(
                                     alpha_value * f[2 * hi], alpha_value * f[2 * hi + 1]
                                 ),
@@ -5167,6 +5194,118 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             cutlass.Float32(1.0) + cute.math.exp(-g, fastmath=False)
         )
         return g * sigmoid * u
+
+    @cute.jit
+    def _take_row_group(self, counter: Int32) -> Int32:
+        """Next group of eight rows of this tile, one per warp."""
+        group = Int32(0)
+        if _p8_laneid() == Int32(0):
+            group = atomic_add_shared_i32(counter, Int32(1))
+        return cute.arch.shuffle_sync(group, Int32(0))
+
+    @cute.jit
+    def _epilogue_rows8(
+        self,
+        intermediate_u32,
+        scale_component,
+        smem_base: Int32,
+        rows_capacity: Int32,
+        intermediate_tiles: Int32,
+        out_row_base: Int32,
+        row_limit: Int32,
+    ):
+        """Finish one ungated N128 tile, eight rows per warp (see h128_rows8)."""
+        z = _p8_licm_fence_i32(Int32(0))
+        smem_u = cute.arch.make_warp_uniform(smem_base)
+        meta_base = cute.arch.make_warp_uniform(
+            smem_u + Int32(self.coop_task_meta_offset) + z
+        )
+        expert_idx = cute.arch.make_warp_uniform(
+            Int32(ld_shared_u32(meta_base + Int32(8))) + z
+        )
+        output_tile = cute.arch.make_warp_uniform(
+            Int32(ld_shared_u32(meta_base + Int32(12))) + z
+        )
+        rows_cap_u = cute.arch.make_warp_uniform(rows_capacity + z)
+        inter_tiles_u = cute.arch.make_warp_uniform(intermediate_tiles)
+        out_row_base_u = cute.arch.make_warp_uniform(out_row_base)
+        row_limit_u = cute.arch.make_warp_uniform(row_limit)
+        words_per_row = cute.arch.make_warp_uniform(inter_tiles_u * Int32(32))
+        scale_tile_base = cute.arch.make_warp_uniform(
+            rows_cap_u * words_per_row + output_tile * rows_cap_u
+        )
+        counter = cute.arch.make_warp_uniform(
+            meta_base + Int32(self.coop_row_group_offset)
+        )
+        epilogue_base = cute.arch.make_warp_uniform(
+            smem_u + Int32(self.coop_epi_offset)
+        )
+
+        lane = _p8_laneid()
+        part = lane & Int32(3)
+        lane_row = lane >> Int32(2)
+        column_xor = part * Int32(LANE_COLUMN_XOR)
+        inter_vecs = int(getattr(self, "p8_inter_vectors", 2))
+        tile_column = output_tile * Int32(128)
+        svh_base = (
+            Int32(self.p8_hidden)
+            + expert_idx * Int32(inter_vecs * self.p8_intermediate)
+            + tile_column
+        )
+        pre_base = (
+            Int32(
+                self.p8_hidden
+                + self.p8_experts * inter_vecs * self.p8_intermediate
+                + self.p8_hidden
+            )
+            + tile_column
+        )
+        columns = scale_layouts()
+        svh = load_pair_scales(scale_component, Int64(svh_base), columns[0], column_xor)
+        pre = load_pair_scales(scale_component, Int64(pre_base), columns[1], column_xor)
+        post = load_pair_scales(
+            scale_component,
+            Int64(pre_base + Int32(self.p8_intermediate)),
+            columns[1],
+            column_xor,
+        )
+        dsuh = load_pair_scales(
+            scale_component,
+            Int64(svh_base + Int32(self.p8_intermediate)),
+            columns[2],
+            column_xor,
+        )
+        ops = Rows8Ops(lane, self._coupled_clamped_relu2)
+        # Words 0..3 or 4..7 of the block of this lane part.
+        store_flip = (lane & Int32(2)) << Int32(1)
+
+        group = cute.arch.make_warp_uniform(self._take_row_group(counter))
+        while (group << Int32(3)) < row_limit_u:
+            values = load_tile_rows8(epilogue_base + (group << Int32(11)), lane)
+            values = finish_rows8(ops, values, svh, pre, post, dsuh)
+            stores, scale_word = quantize_rows8(ops, values)
+            row = (group << Int32(3)) + lane_row
+            if row < row_limit_u:
+                phys_row = out_row_base_u + row
+                word_base = (
+                    phys_row * words_per_row
+                    + output_tile * Int32(32)
+                    + (part << Int32(3))
+                )
+                for half in cutlass.range_constexpr(2):
+                    st_global_v4_u32(
+                        get_ptr_as_int64(
+                            intermediate_u32,
+                            Int64(word_base + (Int32(4 * half) ^ store_flip)),
+                        ),
+                        stores[half][0],
+                        stores[half][1],
+                        stores[half][2],
+                        stores[half][3],
+                    )
+                if part == Int32(0):
+                    intermediate_u32[scale_tile_base + phys_row] = scale_word
+            group = cute.arch.make_warp_uniform(self._take_row_group(counter))
 
     @cute.jit
     def _epilogue_h128_quant_single_tile_8warp(
@@ -6265,6 +6404,8 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     e_base += Int32(32)
 
             n_active = out_pos
+            # The scan reads entries that other lanes of this warp have just stored.
+            cute.arch.sync_warp()
             run_acc = Int32(0)
             p_base = Int32(0)
             while p_base < n_active:
@@ -6392,6 +6533,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 st_shared_u32(meta_ptr + Int32(16), Uint32(valid0))
                 st_shared_u32(meta_ptr + Int32(20), Uint32(valid1))
                 st_shared_u32(meta_ptr + Int32(24), Uint32(m_mask))
+                if cutlass.const_expr(self.fc1_pair):
+                    st_shared_u32(
+                        meta_ptr + Int32(self.coop_row_group_offset), Uint32(0)
+                    )
                 a_val = alpha[expert_idx].to(cutlass.Float32) * input_global_scale[
                     expert_idx
                 ].to(cutlass.Float32)
@@ -6464,11 +6609,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         )
                     cute.arch.sync_threads()
                     # tile1 follows tile0, and a second half exists only behind 64 rows.
-                    self._epilogue_h128_quant_single_tile_8warp(
+                    self._epilogue_rows8(
                         intermediate_u32,
                         scale_component,
                         smem_base,
-                        warp_idx,
                         rows_cap_val,
                         inter_tiles_u,
                         Int32(ld_shared_u32(meta_u)) * Int32(64),
@@ -6476,7 +6620,6 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                             ld_shared_u32(meta_u + Int32(16))
                             + ld_shared_u32(meta_u + Int32(20))
                         ),
-                        6,
                     )
                     cute.arch.sync_threads()
             elif has_rows != Int32(0):
