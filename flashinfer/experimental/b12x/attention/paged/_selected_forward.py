@@ -3101,12 +3101,13 @@ def _compile(
             first_position,
             gate_stride,
             use_fp8_tc,
-        ) = key[:17]
+            _compact_selection,
+            *scale_strides,
+        ) = key
         kv_is_nvfp4 = kv_dtype == "nvfp4"
         kv_is_fp8_block128 = kv_dtype == "fp8_block128"
         kv_has_block_scales = kv_is_nvfp4 or kv_is_fp8_block128
-        key_scale_strides = key[17] if kv_has_block_scales else None
-        value_scale_strides = key[18] if kv_has_block_scales else None
+        key_scale_strides, value_scale_strides = scale_strides if kv_has_block_scales else (None, None)
         request_id_type = Int32 if request_id_bits == 32 else Int64
         if kv_is_nvfp4:
             kv_type = Uint8
