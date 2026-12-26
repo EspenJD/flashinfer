@@ -995,6 +995,42 @@ def index_topk_fp8(
         )
     if not final_values.is_contiguous() or not final_raw_indices.is_contiguous():
         raise ValueError("paged indexer top-k buffers must be contiguous")
+    from .stream_select import run_stream_index, stream_enabled, supports_stream
+
+    if (
+        stream_enabled()
+        and use_shared_prefill_scorer
+        and supports_stream(
+            rows=q_rows,
+            heads=indexer_heads,
+            topk=topk,
+            keys=page_table_width * page_size,
+            tile_logits=tile_logits,
+            output_physical_slots=output_physical_slots,
+        )
+    ):
+        sample_keys, sample_scales = scratch.get_indexer_gather_outputs(
+            row_count=supertile_tokens
+        )
+        run_stream_index(
+            q_fp8=q_fp8,
+            weights=weights,
+            index_k_cache=index_k_cache,
+            page_table=metadata.real_page_table,
+            row_lengths=metadata.cache_seqlens_int32,
+            active_width=binding_active_width,
+            sample_keys=sample_keys,
+            sample_scales=sample_scales,
+            sample_ends=scratch.get_indexer_contiguous_lengths(row_count=q_rows),
+            row_ends=scratch.get_paged_indexer_runtime_lengths(row_count=q_rows),
+            scratch=tile_logits,
+            out_values=final_values,
+            out_indices=final_raw_indices,
+            launchers=None if launchers is None else launchers["stream"],
+            sink=launcher_sink,
+        )
+        return final_raw_indices
+
     # Streaming-fold carry double-buffer (2, M, topk): chunk j reads the running top-k
     # written by chunk j-1 and writes the next half; the final chunk writes the user
     # Two-level cross-chunk fold: each chunk's slices are top-k'd by parallel
