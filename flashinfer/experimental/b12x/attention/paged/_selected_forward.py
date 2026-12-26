@@ -957,7 +957,9 @@ class _SelectedPositionPagedForwardKernel:
         kv_is_fp8_block128: bool = False,
         key_scale_strides: tuple[int, int, int] | None = None,
         value_scale_strides: tuple[int, int, int] | None = None,
+        compact_selection: bool = False,
     ) -> None:
+        self.compact_selection = bool(compact_selection)
         self.q_heads = int(q_heads)
         self.head_dim = int(head_dim)
         self.gate_stride = int(gate_stride)
@@ -968,6 +970,8 @@ class _SelectedPositionPagedForwardKernel:
             raise ValueError("selection groups must be one or the number of KV heads")
         self.first_position = int(first_position)
         self.circular = self.first_position >= 0
+        if self.compact_selection and self.circular:
+            raise ValueError("circular window attention has no selection list to stop at")
         self.selection_width = int(selection_width)
         if self.selection_width < _MIN_SELECTION_WIDTH and not self.circular:
             raise ValueError("selected-position capacity must cover the QSA selection")
@@ -2306,54 +2310,121 @@ class _SelectedPositionPagedForwardKernel:
             softmax,
             is_first=True,
         )
-        for local_tile in cutlass.range(tiles_per_split - Int32(1), unroll=1):
-            tile = split + (Int32(local_tile) + Int32(1)) * splits
-            self._mma_selected_tile(
-                tile,
-                row,
-                kv_head,
-                request_id,
-                request_valid,
-                query_position,
-                key_cache,
-                value_cache,
-                k_descale,
-                v_descale,
-                block_table,
-                selected_positions,
-                continuation,
-                key_bases,
-                value_bases,
-                key_scale_bases,
-                value_scale_bases,
-                shared_query,
-                shared_key,
-                shared_value,
-                shared_probability,
-                shared_row_scale,
-                shared_qk_scratch,
-                score_scale,
-                num_cache_pages,
-                table_width,
-                thread,
-                tiled_mma_qk,
-                tiled_mma_pv,
-                register_query,
-                register_key,
-                register_probability,
-                register_value,
-                copy_query,
-                copy_key,
-                copy_probability,
-                copy_value,
-                copy_source_query,
-                copy_source_key,
-                copy_source_probability,
-                copy_source_value,
-                accumulator_output,
-                softmax,
-                is_first=False,
-            )
+        if const_expr(self.compact_selection):
+            # The list holds its valid positions first and only -1 after them, so
+            # the first empty tile of a split ends it. Tile 0 always runs: it
+            # initializes the running softmax, also for an empty split.
+            selection_row = row.to(Int64) * Int64(self.selection_groups)
+            if const_expr(self.selection_groups > 1):
+                selection_row += kv_head.to(Int64)
+            selection_begin = selection_row * Int64(self.selection_width)
+            local_tile = Int32(1)
+            while local_tile < tiles_per_split:
+                tile = split + local_tile * splits
+                first_selected = cute.arch.make_warp_uniform(
+                    selected_positions[
+                        selection_begin + (tile * Int32(self.tile_n)).to(Int64)
+                    ].to(Int32)
+                )
+                local_tile += Int32(1)
+                if request_valid & (first_selected >= Int32(0)):
+                    self._mma_selected_tile(
+                        tile,
+                        row,
+                        kv_head,
+                        request_id,
+                        request_valid,
+                        query_position,
+                        key_cache,
+                        value_cache,
+                        k_descale,
+                        v_descale,
+                        block_table,
+                        selected_positions,
+                        continuation,
+                        key_bases,
+                        value_bases,
+                        key_scale_bases,
+                        value_scale_bases,
+                        shared_query,
+                        shared_key,
+                        shared_value,
+                        shared_probability,
+                        shared_row_scale,
+                        shared_qk_scratch,
+                        score_scale,
+                        num_cache_pages,
+                        table_width,
+                        thread,
+                        tiled_mma_qk,
+                        tiled_mma_pv,
+                        register_query,
+                        register_key,
+                        register_probability,
+                        register_value,
+                        copy_query,
+                        copy_key,
+                        copy_probability,
+                        copy_value,
+                        copy_source_query,
+                        copy_source_key,
+                        copy_source_probability,
+                        copy_source_value,
+                        accumulator_output,
+                        softmax,
+                        is_first=False,
+                    )
+                else:
+                    local_tile = tiles_per_split
+        else:
+            for local_tile in cutlass.range(tiles_per_split - Int32(1), unroll=1):
+                tile = split + (Int32(local_tile) + Int32(1)) * splits
+                self._mma_selected_tile(
+                    tile,
+                    row,
+                    kv_head,
+                    request_id,
+                    request_valid,
+                    query_position,
+                    key_cache,
+                    value_cache,
+                    k_descale,
+                    v_descale,
+                    block_table,
+                    selected_positions,
+                    continuation,
+                    key_bases,
+                    value_bases,
+                    key_scale_bases,
+                    value_scale_bases,
+                    shared_query,
+                    shared_key,
+                    shared_value,
+                    shared_probability,
+                    shared_row_scale,
+                    shared_qk_scratch,
+                    score_scale,
+                    num_cache_pages,
+                    table_width,
+                    thread,
+                    tiled_mma_qk,
+                    tiled_mma_pv,
+                    register_query,
+                    register_key,
+                    register_probability,
+                    register_value,
+                    copy_query,
+                    copy_key,
+                    copy_probability,
+                    copy_value,
+                    copy_source_query,
+                    copy_source_key,
+                    copy_source_probability,
+                    copy_source_value,
+                    accumulator_output,
+                    softmax,
+                    is_first=False,
+                )
 
         if const_expr(self.qk_n_warps == 1):
             if thread < Int32(self.qk_warps * 32):
@@ -2887,6 +2958,7 @@ def _cache_key(
     selection_groups: int = 1,
     first_position: int = -1,
     gate_stride: int = -1,
+    compact_selection: bool = False,
     key_scales: torch.Tensor | None = None,
     value_scales: torch.Tensor | None = None,
     block_scale_mode: str | None | object = _UNSET_BLOCK_SCALE_MODE,
@@ -2905,6 +2977,7 @@ def _cache_key(
     eff_return_lse = bool(return_lse) if direct_output else True
     use_fp8_tc = (
         block_scale_mode is None
+        and not compact_selection
         and direct_output
         and not eff_return_lse
         and selection_groups == 1
@@ -2936,6 +3009,7 @@ def _cache_key(
         int(first_position),
         int(gate_stride) if direct_output else -1,
         use_fp8_tc,
+        bool(compact_selection),
     )
     if block_scale_mode is not None:
         assert key_scales is not None and value_scales is not None
@@ -2982,6 +3056,7 @@ def _compile(
     selection_groups: int = 1,
     first_position: int = -1,
     output_gate: torch.Tensor | None = None,
+    compact_selection: bool = False,
     key_scales: torch.Tensor | None = None,
     value_scales: torch.Tensor | None = None,
     block_scale_mode: str | None | object = _UNSET_BLOCK_SCALE_MODE,
@@ -2999,6 +3074,7 @@ def _compile(
         selection_groups=selection_groups,
         first_position=first_position,
         gate_stride=_output_gate_stride(output_gate, query),
+        compact_selection=compact_selection,
         key_scales=key_scales,
         value_scales=value_scales,
         block_scale_mode=block_scale_mode,
@@ -3072,6 +3148,7 @@ def _compile(
                 selection_groups=selection_groups,
                 first_position=first_position,
                 gate_stride=gate_stride,
+                compact_selection=compact_selection,
             )
         base_spec_values = (
             q_heads,
@@ -3107,6 +3184,9 @@ def _compile(
             "first_position",
             "gate_stride",
         )
+        if compact_selection:
+            base_spec_values = (*base_spec_values, True)
+            base_spec_labels = (*base_spec_labels, "compact_selection")
         if kv_has_block_scales:
             compile_spec = KernelCompileSpec.from_key(
                 "attention.paged.selected_forward",

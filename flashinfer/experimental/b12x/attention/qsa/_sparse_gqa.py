@@ -309,8 +309,14 @@ def compile_sparse_paged_gqa(
     output_gate: torch.Tensor | None = None,
     key_scales: torch.Tensor | None = None,
     value_scales: torch.Tensor | None = None,
+    compact_selection: bool = False,
 ) -> dict[str, object]:
-    """Compile both legal QSA sparse-GQA ABIs and retain their raw carriers."""
+    """Compile both legal QSA sparse-GQA ABIs and retain their raw carriers.
+
+    ``compact_selection`` promises that every row of ``selected_positions`` holds
+    its valid positions first and only -1 after them; the kernels then stop at
+    the end of the list.
+    """
     from ..paged._selected_forward import _compile, launch_sparse_gqa_merge
 
     result: dict[str, object] = {}
@@ -331,6 +337,7 @@ def compile_sparse_paged_gqa(
             else 1,
             key_scales=key_scales,
             value_scales=value_scales,
+            compact_selection=compact_selection,
         )
     # Split merge is a distinct CuTe ABI; compile-only returns its carrier.
     partial_output = torch.empty(
