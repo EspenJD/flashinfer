@@ -350,9 +350,13 @@ def packed_decode_npk_scalar_fast_to_e4m3x8(
 
 @dsl_user_op
 def packed_decode_npk_scalar32_fast_to_e4m3x8(
-    a, b, s2, s2_b, from_hi, bits: int, alphabet: str = "e4m3", *, loc=None, ip=None
+    a, b, s2, bits: int, alphabet: str = "e4m3", *, loc=None, ip=None
 ):
-    """32-bit-only constant-rate K3/K4 procedural-NPK decode to E4M3x8 (no 64-bit shr.u64)."""
+    """32-bit-only constant-rate K3/K4 procedural-NPK decode to E4M3x8 (no 64-bit shr.u64).
+
+    K4 lanes start on a word (``s2 == 0`` for every lane), so two shared shifts leave all eight windows on byte
+    borders. K3 takes the upper four windows from the already aligned pair, 12 bits further on.
+    """
 
     from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 
@@ -368,37 +372,38 @@ def packed_decode_npk_scalar32_fast_to_e4m3x8(
     tail_ptx = _npk_projection_tail_ptx(
         _resolve_static_npk_alphabet(alphabet, is_k4=(bits == 4))
     )
-    w5_extract = (
-        "prmt.b32 w5, win_a, 0, 0x4421;"
-        if bits == 4
-        else f"shr.u32 w5, win_a, {2 * bits}; and.b32 w5, w5, 0xffff;"
-    )
-    w1_extract = (
-        "prmt.b32 w1, win_b, 0, 0x4421;"
-        if bits == 4
-        else f"shr.u32 w1, win_b, {2 * bits}; and.b32 w1, w1, 0xffff;"
-    )
+    if bits == 4:
+        windows = """prmt.b32 win_b, $3, $2, 0x5432;
+            shr.u32 lo_w, $3, 4;
+            shr.u32 hi_w, win_b, 4;
+            prmt.b32 w7, $3, 0, 0x4410;
+            prmt.b32 w6, lo_w, 0, 0x4410;
+            prmt.b32 w5, $3, 0, 0x4421;
+            prmt.b32 w4, lo_w, 0, 0x4421;
+            prmt.b32 w3, win_b, 0, 0x4410;
+            prmt.b32 w2, hi_w, 0, 0x4410;
+            prmt.b32 w1, win_b, 0, 0x4421;
+            prmt.b32 w0, hi_w, 0, 0x4421;"""
+    else:
+        windows = """shf.r.wrap.b32 win_a, $3, $2, $4;
+            shr.u32 hi_w, $2, $4;
+            shf.r.wrap.b32 win_b, win_a, hi_w, 12;
+            prmt.b32 w7, win_a, 0, 0x4410;
+            shl.b32 w6, win_a, 13; shr.u32 w6, w6, 16;
+            shr.u32 w5, win_a, 6; and.b32 w5, w5, 0xffff;
+            shl.b32 w4, win_a, 7; shr.u32 w4, w4, 16;
+            prmt.b32 w3, win_b, 0, 0x4410;
+            shl.b32 w2, win_b, 13; shr.u32 w2, w2, 16;
+            shr.u32 w1, win_b, 6; and.b32 w1, w1, 0xffff;
+            shl.b32 w0, win_b, 7; shr.u32 w0, w0, 16;"""
     asm = f"""
         {{
-            .reg .pred p_hi;
             .reg .b32 win_a, win_b, lo_w, hi_w;
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M;
             .reg .b32 h01,h23,h45,h67;
             .reg .b16 e01,e23,e45,e67;
-            setp.ne.b32 p_hi, $6, 0;
-            selp.b32 lo_w, $2, $3, p_hi;
-            selp.b32 hi_w, 0,  $2, p_hi;
-            shf.r.wrap.b32 win_a, $3, $2, $4;
-            shf.r.wrap.b32 win_b, lo_w, hi_w, $5;
             mov.b32 M, {multiplier};
-            prmt.b32 w7, win_a, 0, 0x4410;
-            shl.b32 w6, win_a, {16 - bits};     shr.u32 w6, w6, 16;
-            {w5_extract}
-            shl.b32 w4, win_a, {16 - 3 * bits}; shr.u32 w4, w4, 16;
-            prmt.b32 w3, win_b, 0, 0x4410;
-            shl.b32 w2, win_b, {16 - bits};     shr.u32 w2, w2, 16;
-            {w1_extract}
-            shl.b32 w0, win_b, {16 - 3 * bits}; shr.u32 w0, w0, 16;
+            {windows}
             mul.lo.u32 w0, w0, M; lop3.b32 w0, w0, {mask}, {or_operand}, 0x6a;
             mul.lo.u32 w1, w1, M; lop3.b32 w1, w1, {mask}, {or_operand}, 0x6a;
             mul.lo.u32 w2, w2, M; lop3.b32 w2, w2, {mask}, {or_operand}, 0x6a;
@@ -422,11 +427,9 @@ def packed_decode_npk_scalar32_fast_to_e4m3x8(
             Uint32(a).ir_value(loc=loc, ip=ip),
             Uint32(b).ir_value(loc=loc, ip=ip),
             Int32(s2).ir_value(loc=loc, ip=ip),
-            Int32(s2_b).ir_value(loc=loc, ip=ip),
-            Int32(from_hi).ir_value(loc=loc, ip=ip),
         ],
         asm,
-        "=r,=r,r,r,r,r,r",
+        "=r,=r,r,r,r",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -515,17 +518,17 @@ def w4a8_trellis_decode_prefetched_fixed_rate(
         )
     elif cutlass.const_expr(int(rate_code_const) == 2):
         own_lo, own_hi = packed_decode_npk_scalar32_fast_to_e4m3x8(
-            a0, b0, s2, s2_b, from_hi, 3, str(alphabet)
+            a0, b0, s2, 3, str(alphabet)
         )
         send_lo, send_hi = packed_decode_npk_scalar32_fast_to_e4m3x8(
-            a1, b1, s2, s2_b, from_hi, 3, str(alphabet)
+            a1, b1, s2, 3, str(alphabet)
         )
     elif cutlass.const_expr(int(rate_code_const) == 3):
         own_lo, own_hi = packed_decode_npk_scalar32_fast_to_e4m3x8(
-            a0, b0, s2, s2_b, from_hi, 4, str(alphabet)
+            a0, b0, s2, 4, str(alphabet)
         )
         send_lo, send_hi = packed_decode_npk_scalar32_fast_to_e4m3x8(
-            a1, b1, s2, s2_b, from_hi, 4, str(alphabet)
+            a1, b1, s2, 4, str(alphabet)
         )
     else:
         raise ValueError(
