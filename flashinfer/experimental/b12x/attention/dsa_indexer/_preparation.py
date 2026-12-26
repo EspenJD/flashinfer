@@ -245,9 +245,7 @@ def _compile_indexer_context_key(query_payload, config_payload, ordinal):
         from ._mxfp4_preparation import _fused_mxfp4_env_key
 
         return _fused_mxfp4_env_key(query_payload, config_payload, ordinal)
-    from .stream_select import stream_enabled
-
-    return ("stream",) if stream_enabled() else ()
+    return ()
 
 
 @program_cache(scope="preparation", context_key=_compile_indexer_context_key)
@@ -302,14 +300,17 @@ def compile_indexer(query_payload, config_payload, ordinal):
             allow_transient_fold_buffers=False,
             launcher_sink=gathered,
         )
-        stream_launchers = {
-            key[1]: value
-            for key, value in gathered.items()
-            if isinstance(key, tuple) and key[0] == "stream"
-        }
-        if stream_launchers:
-            # The streaming search has one form for every width; the staged route's kernels are not needed.
-            return {"stream": MappingProxyType(stream_launchers)}
+        if binding.route == "packed_stream":
+            # One form for every width.
+            return {
+                "stream": MappingProxyType(
+                    {
+                        key[1]: value
+                        for key, value in gathered.items()
+                        if isinstance(key, tuple) and key[0] == "stream"
+                    }
+                )
+            }
         if binding.route != "paged_fused":
             # A single live supertile combines the first and final top-k arms.
             short_width = min(

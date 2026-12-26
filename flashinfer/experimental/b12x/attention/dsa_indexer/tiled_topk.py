@@ -1608,10 +1608,8 @@ def _build_tiled_topk_kernel(
     smem_candidate_capacity: int = _DEFAULT_SMEM_CANDIDATES,
     write_values: bool = True,
     in_place_carry: bool = False,
-    sweep: bool = False,
 ):
     return DSATiledTopkKernel(
-        skip_negative_lengths=sweep,
         is_tiled=True,
         block_q=block_q,
         block_k=block_k,
@@ -1914,11 +1912,6 @@ def run_tiled_topk(
     flat_carry_indices = carry_indices.reshape(-1).contiguous()
 
     smem_candidate_capacity = _resolve_smem_candidate_capacity(topk=topk)
-    # Few blocks walk the rows, so a supertile without visible keys costs one read per row. The first supertile always
-    # has keys: there one block per row balances better.
-    from .sweep_kernel import SWEEP_CTAS, sweep_enabled
-
-    sweep = sweep_enabled() and extent_splits == 1 and not is_first
     kernel = _build_tiled_topk_kernel(
         block_q,
         block_k,
@@ -1930,7 +1923,6 @@ def run_tiled_topk(
         smem_candidate_capacity,
         bool(write_values),
         bool(in_place_carry),
-        sweep,
     )
     input_key_tensor = tile_logits
     lengths_key_tensor = lengths
@@ -1965,7 +1957,7 @@ def run_tiled_topk(
         Int32(output_page_size),
         Int32(output_row_stride),
         Int32(output_row_base),
-        Int32(SWEEP_CTAS if sweep else 1),
+        Int32(1),
         current_cuda_stream(),
     )
     cache_key = (
@@ -1996,7 +1988,6 @@ def run_tiled_topk(
             smem_candidate_capacity,
             bool(write_values),
             bool(in_place_carry),
-            sweep,
         ),
     )
     compile_spec = KernelCompileSpec.from_key(

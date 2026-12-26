@@ -3065,23 +3065,12 @@ def run_contiguous_logits_kernel(
         )
     )
 
-    from .sweep_kernel import SWEEP_CTAS, build_sweep_kernel, supports_sweep, sweep_enabled
-
-    _sweep = (
-        sweep_enabled()
-        and _tiled_output
-        and _prefill_block_k == _PREFILL_BLOCK_K
-        and score_mode == IndexerScoreMode.DSA_RELU_SUM
-        and supports_sweep(valid_q_rows=valid_q_rows, num_heads=int(q_fp8.shape[1]))
-    )
     if _prefill_block_k == _PREFILL512_BLOCK_K:
         kernel = _build_dsa_contiguous_prefill512_kernel(
             tiled_output=_tiled_output,
             num_heads=int(q_fp8.shape[1]),
             score_mode=score_mode,
         )
-    elif _sweep:
-        kernel = build_sweep_kernel(int(q_fp8.shape[1]))
     elif _use_prefill:
         kernel = _build_dsa_contiguous_prefill_kernel(
             tiled_output=_tiled_output,
@@ -3177,8 +3166,6 @@ def run_contiguous_logits_kernel(
                 "prefill512" if _prefill_block_k == _PREFILL512_BLOCK_K else "prefill"
             )
         )
-        if _sweep:
-            _prefill_cache_variant = f"sweep{SWEEP_CTAS}"
         q_heads_batch = (
             (
                 _PREFILL512_H32_Q_HEADS_BATCH

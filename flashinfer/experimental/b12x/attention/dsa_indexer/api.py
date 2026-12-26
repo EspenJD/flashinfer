@@ -76,6 +76,7 @@ class Caps:
             "paged_fused",
             "paged_tiled",
             "packed_contiguous",
+            "packed_stream",
         ):
             raise ValueError("unsupported DSA route")
         object.__setattr__(

@@ -954,7 +954,7 @@ def index_topk_fp8(
             f"supertile_tokens={supertile_tokens}, block_k={topk_block_k}"
         )
     supertile_k_tiles = supertile_tokens // topk_block_k
-    if route not in ("paged_tiled", "packed_contiguous"):
+    if route not in ("paged_tiled", "packed_contiguous", "packed_stream"):
         raise RuntimeError(f"unsupported paged indexer route {route!r}")
     tile_logits = scratch.get_indexer_contiguous_tile_logits()
     if tile_logits is None:
@@ -995,22 +995,15 @@ def index_topk_fp8(
         )
     if not final_values.is_contiguous() or not final_raw_indices.is_contiguous():
         raise ValueError("paged indexer top-k buffers must be contiguous")
-    from .stream_select import run_stream_index, stream_enabled, supports_stream
+    if route == "packed_stream":
+        from .stream_select import SAMPLE_CAPACITY, TOPK, run_stream_index
 
-    if (
-        stream_enabled()
-        and use_shared_prefill_scorer
-        and supports_stream(
-            rows=q_rows,
-            heads=indexer_heads,
-            topk=topk,
-            keys=page_table_width * page_size,
-            tile_logits=tile_logits,
-            output_physical_slots=output_physical_slots,
-        )
-    ):
+        if output_physical_slots or topk != TOPK:
+            raise ValueError(
+                f"packed-stream indexer route returns token positions and top-k {TOPK} only"
+            )
         sample_keys, sample_scales = scratch.get_indexer_gather_outputs(
-            row_count=supertile_tokens
+            row_count=SAMPLE_CAPACITY
         )
         run_stream_index(
             q_fp8=q_fp8,

@@ -53,6 +53,7 @@ INDEXER_PAGED_ROUTE_AUTO = "auto"
 INDEXER_PAGED_ROUTE_FUSED = "paged_fused"
 INDEXER_PAGED_ROUTE_TILED = "paged_tiled"
 INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS = "packed_contiguous"
+INDEXER_PAGED_ROUTE_PACKED_STREAM = "packed_stream"
 INDEXER_SOURCE_LAYOUT_PAGED = "paged"
 INDEXER_SOURCE_LAYOUT_CONTIGUOUS = "contiguous"
 _INDEXER_PAGED_ROUTES = frozenset(
@@ -61,6 +62,7 @@ _INDEXER_PAGED_ROUTES = frozenset(
         INDEXER_PAGED_ROUTE_FUSED,
         INDEXER_PAGED_ROUTE_TILED,
         INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS,
+        INDEXER_PAGED_ROUTE_PACKED_STREAM,
     }
 )
 _INDEXER_SOURCE_LAYOUTS = frozenset(
@@ -350,6 +352,7 @@ class _B12XIndexerPagedScratchLayout:
     nbytes: int
     supertile_tokens: int
     max_chunks: int
+    fold_carry_chunks: int
     route: str
     stream_scorer: bool
     persistent_scorer_ctas: int
@@ -921,6 +924,17 @@ def _resolve_indexer_paged_route(
                 f"max_q_rows={int(caps.max_q_rows)}, topk={int(caps.topk)}, "
                 f"width={width}, num_q_heads={int(caps.num_q_heads)}"
             )
+    elif route == INDEXER_PAGED_ROUTE_PACKED_STREAM:
+        from .stream_select import supports_stream
+
+        shape = dict(
+            rows=int(caps.max_q_rows),
+            heads=int(caps.num_q_heads),
+            topk=int(caps.topk),
+            keys=int(caps.max_page_table_width) * int(caps.page_size),
+        )
+        if str(caps.score_mode) != "dsa" or not supports_stream(**shape):
+            raise ValueError(f"packed-stream indexer route does not support {shape}")
     elif route != INDEXER_PAGED_ROUTE_TILED:
         raise ValueError(f"unsupported indexer paged route {route!r}")
     return route, prefill_block_k
@@ -967,6 +981,20 @@ def _indexer_paged_scratch_layout(
         * _PAGED_INDEX_TILE_BLOCK_Q
         * _PAGED_INDEX_TILE_BLOCK_K,
     )
+    gather_k_rows = (
+        int(supertile_tokens) if route == INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS else 0
+    )
+    # Streaming-fold carry double-buffer: two (M, topk) halves ping-pong across
+    # supertile chunks (replaces the old max_chunks-deep candidate slab and the
+    # merge_positions buffer, both of which the merge step required).
+    fold_carry_chunks = 2 if int(max_chunks) > 1 else 0
+    if route == INDEXER_PAGED_ROUTE_PACKED_STREAM:
+        from .stream_select import SAMPLE_CAPACITY, stream_scratch_elements
+
+        # It keeps candidates instead of whole score supertiles and folds nothing.
+        tile_logits_elements = stream_scratch_elements(max_q_rows)
+        gather_k_rows = SAMPLE_CAPACITY
+        fold_carry_chunks = 0
     device = torch.device(caps.device)
     if device.type == "cuda":
         num_sms = effective_cooperative_sms(
@@ -1008,10 +1036,6 @@ def _indexer_paged_scratch_layout(
             int(caps.topk),
             int(num_sms),
         )
-    gather_k_rows = (
-        int(supertile_tokens) if route == INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS else 0
-    )
-
     cursor = 0
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
     gather_k_quant_offset_bytes = cursor
@@ -1044,11 +1068,6 @@ def _indexer_paged_scratch_layout(
     topk_indices_offset_bytes = cursor
     cursor += max_q_rows * int(caps.topk) * dtype_nbytes(torch.int32)
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-
-    # Streaming-fold carry double-buffer: two (M, topk) halves ping-pong across
-    # supertile chunks (replaces the old max_chunks-deep candidate slab and the
-    # merge_positions buffer, both of which the merge step required).
-    fold_carry_chunks = 2 if int(max_chunks) > 1 else 0
 
     candidate_values_offset_bytes = cursor
     cursor += (
@@ -1143,6 +1162,7 @@ def _indexer_paged_scratch_layout(
         nbytes=max(int(cursor), SCRATCH_ALIGN_BYTES),
         supertile_tokens=supertile_tokens,
         max_chunks=max_chunks,
+        fold_carry_chunks=fold_carry_chunks,
         route=route,
         stream_scorer=stream_scorer,
         persistent_scorer_ctas=persistent_scorer_ctas,
@@ -1393,7 +1413,7 @@ def _materialize_indexer_paged_scratch(
     )
     # Streaming-fold carry double-buffer (two halves) when chunking is possible;
     # otherwise no carry buffer. merge_positions is gone with the merge step.
-    fold_carry_chunks = 2 if int(layout.max_chunks) > 1 else 0
+    fold_carry_chunks = int(layout.fold_carry_chunks)
     if fold_carry_chunks:
         candidate_values, _ = materialize_scratch_view(
             scratch_storage,

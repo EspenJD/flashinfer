@@ -11,7 +11,6 @@ Same scores as ``DSAContiguousLogitsPrefillKernel`` (same tiles, same order of e
 from __future__ import annotations
 
 from functools import lru_cache
-import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -47,10 +46,6 @@ _Q_STAGE_BYTES = _BLOCK_Q * _HEAD_DIM
 
 SWEEP_HEADS = (8,)
 SWEEP_CTAS = 376  # two rounds over the 188 SMs of the largest SM120 part
-
-
-def sweep_enabled() -> bool:
-    return os.environ.get("B12X_DSA_SWEEP", "0") == "1"
 
 
 def supports_sweep(*, valid_q_rows: int, num_heads: int) -> bool:

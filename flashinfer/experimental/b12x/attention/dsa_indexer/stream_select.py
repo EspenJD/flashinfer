@@ -13,7 +13,6 @@ Scores have the same bits as ``DSAContiguousLogitsPrefillKernel``. A row that mi
 from __future__ import annotations
 
 from functools import lru_cache
-import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -1314,28 +1313,29 @@ def run_candidate_topk_kernel(*, candidates, counts, out_values, out_indices, **
 MISSED: dict[int, torch.Tensor] = {}
 
 
-def stream_enabled() -> bool:
-    return os.environ.get("B12X_DSA_STREAM", "0") == "1"
-
-
-def supports_stream(
-    *, rows: int, heads: int, topk: int, keys: int, tile_logits: torch.Tensor, output_physical_slots: bool
-) -> bool:
-    q_tiles = -(-rows // _BLOCK_Q)
-    need = q_tiles * SAMPLE_CAPACITY * _BLOCK_Q + rows * (2 * CAPACITY + 2) + 3
-    return supports_sweep(valid_q_rows=rows, num_heads=heads) and (
-        topk == TOPK
+def supports_stream(*, rows: int, heads: int, topk: int, keys: int) -> bool:
+    """Shapes of the ``packed_stream`` route. Its pages must also lie a multiple of 8,192 bytes apart."""
+    return (
+        supports_sweep(valid_q_rows=rows, num_heads=heads)
+        and topk == TOPK
         and keys <= SAMPLE_CAPACITY * _STEPS[-1]
-        and not output_physical_slots
-        and int(tile_logits.numel()) >= need
     )
+
+
+def _scratch_parts(rows: int) -> tuple[int, ...]:
+    """Sizes of: sample scores, whose room the candidate lists take over; cuts; counts; width; misses."""
+    return max(-(-rows // _BLOCK_Q) * SAMPLE_CAPACITY * _BLOCK_Q, rows * 2 * CAPACITY), rows, rows, 1, 2
+
+
+def stream_scratch_elements(rows: int) -> int:
+    return sum(_scratch_parts(rows))
 
 
 def run_stream_index(
     *, q_fp8, weights, index_k_cache, page_table, row_lengths, active_width, sample_keys, sample_scales, sample_ends,
     row_ends, scratch, out_values, out_indices, launchers=None, sink=None
 ):
-    """Exact top-k key positions and scores of every row. ``scratch`` is the float32 score buffer of the staged path.
+    """Exact top-k key positions and scores of every row. ``scratch`` holds ``stream_scratch_elements(rows)`` float32 values.
 
     Without ``active_width`` the longest row is the width.
     """
@@ -1351,11 +1351,14 @@ def run_stream_index(
     if int(page_table.shape[0]) != 1 and int(page_table.stride(0)) != 0:
         raise ValueError("the search needs one page table for all rows")
     launch = {"launchers": launchers, "sink": sink}
-    parts = -(-rows // _BLOCK_Q) * SAMPLE_CAPACITY * _BLOCK_Q, rows * 2 * CAPACITY, rows, rows, 1, 2
+    parts = _scratch_parts(rows)
     flat = scratch.reshape(-1)
-    starts = [sum(parts[:index]) for index in range(len(parts))]
-    tile_scores, candidates, cuts, counts, width, missed = (flat[start : start + size] for start, size in zip(starts, parts, strict=True))
-    candidates = candidates.view(torch.uint32).view(rows, CAPACITY, 2)
+    if int(flat.shape[0]) < sum(parts):
+        raise ValueError(f"the search needs {sum(parts)} scratch elements, got {int(flat.shape[0])}")
+    tile_scores, cuts, counts, width, missed = flat[: sum(parts)].split(parts)
+    # The cut is the last reader of the sample scores and runs before the first candidate is written.
+    candidates = tile_scores[: rows * 2 * CAPACITY].view(torch.uint32).view(rows, CAPACITY, 2)
+    tile_scores = tile_scores[: -(-rows // _BLOCK_Q) * SAMPLE_CAPACITY * _BLOCK_Q]
     counts = counts.view(torch.int32)
     if active_width is None:
         active_width = width.view(torch.int32)

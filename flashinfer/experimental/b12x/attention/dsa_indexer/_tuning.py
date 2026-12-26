@@ -120,7 +120,13 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
         raise ValueError("unsupported DSA source layout")
     if query.mode not in ("decode", "prefill"):
         raise ValueError("unsupported DSA mode")
-    if query.route not in ("auto", "paged_fused", "paged_tiled", "packed_contiguous"):
+    if query.route not in (
+        "auto",
+        "paged_fused",
+        "paged_tiled",
+        "packed_contiguous",
+        "packed_stream",
+    ):
         raise ValueError("unsupported DSA route")
     if query.page_size <= 0 or query.max_q_rows <= 0 or query.top_k <= 0:
         raise ValueError("DSA capacities must be positive")
@@ -336,6 +342,7 @@ def _tuning_ctas(query: DsaIndexerQuery, device: DeviceIdentity | None) -> int:
     if query.source_layout != "paged" or query.route in (
         "paged_tiled",
         "packed_contiguous",
+        "packed_stream",
     ):
         return 0
     if query.shared_page_table or query.mode == "prefill":
