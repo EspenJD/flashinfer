@@ -76,6 +76,8 @@ from b12x.moe._shared.p8.kernels.h128_rows8 import (
     tile_byte_xor,
 )
 from b12x.moe._shared.p8.kernels.npk_decode import (
+    _p8_cp_async4_l2_evict_first,
+    _p8_create_l2_evict_first_policy,
     w4a8_stage_trellis_b_tile_fixed_rate,
     w4a8_trellis_decode_prefetched_fixed_rate,
     w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed,
@@ -977,12 +979,15 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         )
         self.coop_dec_b_start = self.coop_raw_b_start + 2 * self.coop_b_stage_bytes
         self.coop_dec_b_slot_bytes = 4096 if ungated else 8192
+        # The pair layout hands over whole K64 slices: two slots of two K32 halves.
+        self.coop_dec_b_halves = 4 if self.fc1_pair else 2
         # The pair layout stages both M64 halves of a tile for one epilogue pass.
         self.coop_warp_q_offset = self.coop_epi_offset + (
             16384 if ungated and not self.fc1_pair else 32768
         )
         self.coop_shared_bytes = max(
-            self.coop_dec_b_start + 2 * self.coop_dec_b_slot_bytes,
+            self.coop_dec_b_start
+            + self.coop_dec_b_halves * self.coop_dec_b_slot_bytes,
             # The pair layout finishes eight rows per warp in registers.
             self.coop_warp_q_offset + (0 if self.fc1_pair else 8 * 512),
         )
@@ -1017,9 +1022,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         csf_base_word=None,
         csf_sec=None,
         csf_row_group=None,
+        stage_a: cutlass.Constexpr[bool] = True,
+        stage_sfb: cutlass.Constexpr[bool] = True,
     ):
         a_stage_base = smem_base + Int32(self.coop_stage_start) + (stage << Int32(13))
-        if my_valid_rows > Int32(0):
+        if cutlass.const_expr(stage_a) and my_valid_rows > Int32(0):
             my_a_base = a_stage_base + (p_half << Int32(12))
             k_word_off = k64_slice << Int32(4)
             is_v0 = tok_w0 & Int32(1)
@@ -1061,7 +1068,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 + Int32(self.coop_sf_start)
                 + (k128_idx & Int32(1)) * Int32(self.coop_sf_bytes)
             )
-            if my_valid_rows > Int32(0):
+            if cutlass.const_expr(stage_a) and my_valid_rows > Int32(0):
                 my_sfa_base = sf_base + (p_half << Int32(8))
                 is_vsf = tok_sf & Int32(1)
                 sf_off = (tok_sf >> Int32(1)) + (k128_idx << Int32(2))
@@ -1070,7 +1077,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     get_ptr_as_int64(scale_storage, sf_off),
                     is_vsf,
                 )
-            if h_tid < Int32(32) and (
+            if cutlass.const_expr(stage_sfb) and h_tid < Int32(32) and (
                 cutlass.const_expr(not getattr(self, "p8_ungated", False))
                 or p_half == Int32(0)
             ):
@@ -3681,46 +3688,93 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             _p8_st_shared_v4_u32(dst, w[0], w[1], w[2], w[3])
 
     @cute.jit
-    def _producer_kloop_pair(
+    def _stage_own_raw(
+        self,
+        w13_rp: cute.Tensor,
+        raw_slot: Int32,
+        tile_base: Int64,
+        tr_k16_stride: Int32,
+        lane: Int32,
+        first_n16: Int32,
+        n16_pairs: cutlass.Constexpr[int],
+        tile_u32_const: cutlass.Constexpr[int],
+    ) -> None:
+        """Copy one K32 step of the packed weights that this warp unpacks itself."""
+        span = int(n16_pairs) * int(tile_u32_const) // 4
+        policy = _p8_create_l2_evict_first_policy()
+        for i in cutlass.range_constexpr((2 * span + 31) // 32):
+            idx = lane + Int32(32 * i)
+            if idx < Int32(2 * span):
+                k16 = Int32(0)
+                if idx >= Int32(span):
+                    k16 = Int32(1)
+                pos = idx - k16 * Int32(span)
+                _p8_cp_async4_l2_evict_first(
+                    raw_slot
+                    + k16 * Int32(32 * int(tile_u32_const))
+                    + first_n16 * Int32(4 * int(tile_u32_const))
+                    + (pos << Int32(4)),
+                    get_ptr_as_int64(
+                        w13_rp,
+                        tile_base
+                        + Int64(k16) * Int64(tr_k16_stride)
+                        + Int64((pos << Int32(2)) + first_n16 * Int32(int(tile_u32_const))),
+                    ),
+                    policy,
+                )
+
+    @cute.jit
+    def _producer_kloop_slices(
         self,
         packed_a_u32: cute.Tensor,
         scale_storage: cute.Tensor,
         w13_rp: cute.Tensor,
         w13_sfb_rp: cute.Tensor,
         smem_base: Int32,
-        h_tid: Int32,
         lane: Int32,
-        pair_base: Int32,
-        valid0: Int32,
-        valid1: Int32,
-        tok0,
-        tok1,
+        first_n16: Int32,
+        a_tid: Int32,
+        stage_a: Int32,
+        stage_sfb: Int32,
+        valid,
+        tok,
         a_smem,
         my_b_tile_base: Int64,
         tr_k16_stride: Int32,
         my_sfb_word_base: Int64,
         input_k64_tiles: Int32,
+        n16_pairs: cutlass.Constexpr[int],
         rate_code_const: cutlass.Constexpr[int],
         tile_u32_const: cutlass.Constexpr[int],
     ):
-        """Two producer warps feed one M128 tile: both A halves, the raw weights and four N16 pairs per warp."""
+        """Feed one tile, one hand-over per K64 slice.
+
+        A warp copies and unpacks only its own N16 columns, so producers never wait for
+        each other's copies. The unpacked weights have two slots of a whole slice, and
+        the consumers free a slice's input and weights with one barrier. The groups of
+        ``cp.async`` go in the order inputs, first half, second half in every slice.
+        """
         geom = w4a8_trellis_lane_geom_fast_fixed_rate(lane, rate_code_const)
         packed_e2m1 = bool(
             str(self.trellis_alphabet) == "e2m1"
             or (str(self.trellis_alphabet) == "hybrid" and int(rate_code_const) != 3)
         )
+        tile = int(tile_u32_const)
         own_off = Int32(0)
-        send_off = Int32(8 * int(tile_u32_const))
+        send_off = Int32(8 * tile)
         if (lane & Int32(3)) >= Int32(2):
-            own_off = Int32(8 * int(tile_u32_const))
+            own_off = Int32(8 * tile)
             send_off = Int32(0)
-        raw_own = pair_base * Int32(int(tile_u32_const)) + own_off
-        raw_send = pair_base * Int32(int(tile_u32_const)) + send_off
-        dec_off = (pair_base << Int32(9)) + (lane << Int32(4))
+        raw_own = first_n16 * Int32(tile) + own_off
+        raw_send = first_n16 * Int32(tile) + send_off
         raw_b0 = smem_base + Int32(self.coop_raw_b_start)
         raw_b1 = raw_b0 + Int32(self.coop_b_stage_bytes)
-        dec0 = smem_base + Int32(self.coop_dec_b_start) + dec_off
-        dec1 = dec0 + Int32(self.coop_dec_b_slot_bytes)
+        dec_lane = (
+            smem_base
+            + Int32(self.coop_dec_b_start)
+            + (first_n16 << Int32(9))
+            + (lane << Int32(4))
+        )
 
         csf_bounds = None
         csf_vo = None
@@ -3738,18 +3792,18 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             )
             csf_vo = Int64(0)
             csf_base_word = Uint32(0)
-            if h_tid < Int32(32):
+            if stage_sfb != Int32(0):
                 csf_vo = self.csf_reader.plane.group_value_offset(
                     w13_sfb_rp.iterator, coherent=self.csf_reader.coherent
                 )
                 csf_base_word = self.csf_reader.prefetch_row_bases(
-                    w13_sfb_rp.iterator, csf_src_exp, csf_row_group, h_tid
+                    w13_sfb_rp.iterator, csf_src_exp, csf_row_group, lane
                 )
                 csf_storage_u8 = cute.recast_ptr(
                     w13_sfb_rp.iterator, dtype=cutlass.Uint8
                 )
                 for chunk in cutlass.range_constexpr(csf_n_chunks):
-                    col = h_tid + Int32(chunk * 32)
+                    col = lane + Int32(chunk * 32)
                     if col < Int32(self.csf_reader.plane.storage.column_groups):
                         grp = (
                             csf_row_group
@@ -3766,165 +3820,151 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         csf_bounds[chunk, 1] = be
 
         for first in cutlass.range_constexpr(2):
-            if input_k64_tiles > Int32(first):
-                self._pair_stage_a(
-                    packed_a_u32,
-                    scale_storage,
-                    w13_sfb_rp,
-                    smem_base,
-                    h_tid,
-                    valid0,
-                    valid1,
-                    tok0,
-                    tok1,
-                    a_smem,
-                    my_sfb_word_base,
-                    Int32(first),
-                    csf_bounds,
-                    csf_vo,
-                    csf_base_word,
-                    csf_sec,
-                    csf_row_group,
-                )
-            w4a8_stage_trellis_b_tile_fixed_rate(
+            self._stage_slice_inputs(
+                packed_a_u32, scale_storage, w13_sfb_rp, smem_base, lane, a_tid,
+                stage_a, stage_sfb, valid, tok, a_smem, my_sfb_word_base,
+                Int32(first), csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
+            )
+        cute.arch.cp_async_commit_group()
+        for kb in cutlass.range_constexpr(2):
+            self._stage_own_raw(
                 w13_rp,
-                raw_b0 if cutlass.const_expr(first == 0) else raw_b1,
-                my_b_tile_base + Int64(2 * first) * Int64(tr_k16_stride),
+                raw_b0 if cutlass.const_expr(kb == 0) else raw_b1,
+                my_b_tile_base + Int64(2 * kb) * Int64(tr_k16_stride),
                 tr_k16_stride,
+                lane,
+                first_n16,
+                n16_pairs,
                 tile_u32_const,
-                h_tid,
-                64,
-                2,
             )
             cute.arch.cp_async_commit_group()
 
-        k64_slice = Int32(0)
+        k64_slice = cute.arch.make_warp_uniform(Int32(0))
         while k64_slice < input_k64_tiles:
-            # --- Sub-slice kb = 0 ---
+            slot = cute.arch.make_warp_uniform(k64_slice & Int32(1))
+            next_slice = cute.arch.make_warp_uniform(k64_slice + Int32(1))
+            dec = dec_lane + slot * Int32(2 * int(self.coop_dec_b_slot_bytes))
+
+            # First half: the raw weights came with the group before the last.
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
-            _p8_bar_sync(5, 64)
-            if cutlass.const_expr(self.csf_inline):
-                if (k64_slice & Int32(1)) == Int32(0) and h_tid < Int32(32):
-                    k128_cur = k64_slice >> Int32(1)
-                    sfb_dst = (
-                        smem_base
-                        + Int32(self.coop_sf_start)
-                        + (k128_cur & Int32(1)) * Int32(self.coop_sf_bytes)
-                        + Int32(self.coop_gate_sfb_offset)
-                    )
-                    csf_group = (my_sfb_word_base & Int64(0xFFFFFFFF)).to(
-                        Int32
-                    ) + k128_cur
-                    self.csf_reader.expand_compressed(
-                        w13_sfb_rp.iterator,
-                        csf_group,
-                        cute.make_ptr(
-                            cutlass.Uint8,
-                            sfb_dst,
-                            cute.AddressSpace.smem,
-                            assumed_align=16,
-                        ),
-                        h_tid,
-                        value_offset=csf_vo,
-                        base_word=csf_base_word,
-                    )
-
-            # Unpack ahead of the consumers; only the stores wait for the free slot.
-            tile = int(tile_u32_const)
-            w0 = self._pair_decode_n16(raw_b0, raw_own, raw_send, geom, lane, rate_code_const, packed_e2m1)
-            w1 = self._pair_decode_n16(raw_b0, raw_own + Int32(tile), raw_send + Int32(tile), geom, lane, rate_code_const, packed_e2m1)
-            w2 = self._pair_decode_n16(raw_b0, raw_own + Int32(2 * tile), raw_send + Int32(2 * tile), geom, lane, rate_code_const, packed_e2m1)
-            w3 = self._pair_decode_n16(raw_b0, raw_own + Int32(3 * tile), raw_send + Int32(3 * tile), geom, lane, rate_code_const, packed_e2m1)
-            if k64_slice >= Int32(1):
-                _p8_bar_sync(3, 192)
-            self._pair_store_n16(dec0, w0, packed_e2m1)
-            self._pair_store_n16(dec0 + Int32(512), w1, packed_e2m1)
-            self._pair_store_n16(dec0 + Int32(1024), w2, packed_e2m1)
-            self._pair_store_n16(dec0 + Int32(1536), w3, packed_e2m1)
-            _p8_bar_arrive(1, 192)
-
-            if k64_slice >= Int32(1):
-                _p8_bar_sync(4, 192)
-            else:
-                _p8_bar_sync(5, 64)
-
-            next_slice = k64_slice + Int32(1)
-            if next_slice < input_k64_tiles:
-                if k64_slice >= Int32(1):
-                    self._pair_stage_a(
-                        packed_a_u32,
-                        scale_storage,
-                        w13_sfb_rp,
-                        smem_base,
-                        h_tid,
-                        valid0,
-                        valid1,
-                        tok0,
-                        tok1,
-                        a_smem,
-                        my_sfb_word_base,
-                        next_slice,
-                        csf_bounds,
-                        csf_vo,
-                        csf_base_word,
-                        csf_sec,
-                        csf_row_group,
-                    )
-                w4a8_stage_trellis_b_tile_fixed_rate(
-                    w13_rp,
+            cute.arch.sync_warp()
+            words = [
+                self._pair_decode_n16(
                     raw_b0,
-                    my_b_tile_base
-                    + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
-                    tr_k16_stride,
-                    tile_u32_const,
-                    h_tid,
-                    64,
-                    2,
+                    raw_own + Int32(i * tile),
+                    raw_send + Int32(i * tile),
+                    geom,
+                    lane,
+                    rate_code_const,
+                    packed_e2m1,
+                )
+                for i in range(int(n16_pairs))
+            ]
+            cute.arch.sync_warp()
+
+            if k64_slice >= Int32(2):
+                # The consumers have left slice k - 2: its input and weight slots are free.
+                if slot == Int32(0):
+                    _p8_bar_sync(3, 192)
+                else:
+                    _p8_bar_sync(4, 192)
+                self._stage_slice_inputs(
+                    packed_a_u32, scale_storage, w13_sfb_rp, smem_base, lane, a_tid,
+                    stage_a, stage_sfb, valid, tok, a_smem, my_sfb_word_base,
+                    k64_slice, csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
                 )
             cute.arch.cp_async_commit_group()
-
-            # --- Sub-slice kb = 1 ---
-            cute.arch.cp_async_wait_group(1)
-            cute.arch.fence_proxy("async.shared", space="cta")
-            _p8_bar_sync(5, 64)
-            for grp2 in cutlass.range_constexpr(2):
-                lo = 2 * grp2
-                w0 = self._pair_decode_n16(raw_b1, raw_own + Int32(lo * tile), raw_send + Int32(lo * tile), geom, lane, rate_code_const, packed_e2m1)
-                w1 = self._pair_decode_n16(raw_b1, raw_own + Int32((lo + 1) * tile), raw_send + Int32((lo + 1) * tile), geom, lane, rate_code_const, packed_e2m1)
-                self._pair_store_n16(dec1 + Int32(lo * 512), w0, packed_e2m1)
-                self._pair_store_n16(dec1 + Int32((lo + 1) * 512), w1, packed_e2m1)
-            _p8_bar_arrive(2, 192)
-
-            _p8_bar_sync(5, 64)
             if next_slice < input_k64_tiles:
-                w4a8_stage_trellis_b_tile_fixed_rate(
+                self._stage_own_raw(
+                    w13_rp,
+                    raw_b0,
+                    my_b_tile_base + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
+                    tr_k16_stride,
+                    lane,
+                    first_n16,
+                    n16_pairs,
+                    tile_u32_const,
+                )
+            cute.arch.cp_async_commit_group()
+            for i in cutlass.range_constexpr(int(n16_pairs)):
+                self._pair_store_n16(dec + Int32(512 * i), words[i], packed_e2m1)
+
+            # Second half.
+            cute.arch.cp_async_wait_group(2)
+            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.sync_warp()
+            for i in cutlass.range_constexpr(int(n16_pairs)):
+                self._pair_store_n16(
+                    dec + Int32(int(self.coop_dec_b_slot_bytes) + 512 * i),
+                    self._pair_decode_n16(
+                        raw_b1,
+                        raw_own + Int32(i * tile),
+                        raw_send + Int32(i * tile),
+                        geom,
+                        lane,
+                        rate_code_const,
+                        packed_e2m1,
+                    ),
+                    packed_e2m1,
+                )
+            cute.arch.sync_warp()
+            if next_slice < input_k64_tiles:
+                self._stage_own_raw(
                     w13_rp,
                     raw_b1,
                     my_b_tile_base
                     + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
                     tr_k16_stride,
+                    lane,
+                    first_n16,
+                    n16_pairs,
                     tile_u32_const,
-                    h_tid,
-                    64,
-                    2,
                 )
             cute.arch.cp_async_commit_group()
 
-            k64_slice += Int32(1)
+            # The inputs of this slice are the third group from the end.
+            cute.arch.cp_async_wait_group(2)
+            cute.arch.fence_proxy("async.shared", space="cta")
+            if cutlass.const_expr(self.csf_inline):
+                if (k64_slice & Int32(1)) == Int32(0) and stage_sfb != Int32(0):
+                    cute.arch.sync_warp()
+                    k128_cur = k64_slice >> Int32(1)
+                    self.csf_reader.expand_compressed(
+                        w13_sfb_rp.iterator,
+                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_cur,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            smem_base
+                            + Int32(self.coop_sf_start)
+                            + (k128_cur & Int32(1)) * Int32(self.coop_sf_bytes)
+                            + Int32(self.coop_gate_sfb_offset),
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        lane,
+                        value_offset=csf_vo,
+                        base_word=csf_base_word,
+                    )
+            if slot == Int32(0):
+                _p8_bar_arrive(1, 192)
+            else:
+                _p8_bar_arrive(2, 192)
+            k64_slice = next_slice
 
     @cute.jit
-    def _pair_stage_a(
+    def _stage_slice_inputs(
         self,
         packed_a_u32: cute.Tensor,
         scale_storage: cute.Tensor,
         w13_sfb_rp: cute.Tensor,
         smem_base: Int32,
-        h_tid: Int32,
-        valid0: Int32,
-        valid1: Int32,
-        tok0,
-        tok1,
+        lane: Int32,
+        a_tid: Int32,
+        stage_a: Int32,
+        stage_sfb: Int32,
+        valid,
+        tok,
         a_smem,
         my_sfb_word_base: Int64,
         k64_slice: Int32,
@@ -3934,26 +3974,49 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         csf_sec,
         csf_row_group,
     ) -> None:
-        """Stage K64 slice `k64_slice` of both M64 halves; the weight scales go with the first half."""
-        for half in cutlass.range_constexpr(2):
-            tok = tok0 if cutlass.const_expr(half == 0) else tok1
+        """Input rows and their scales from the two warps that own them, weight scales from one."""
+        if stage_a != Int32(0):
+            for half in cutlass.range_constexpr(len(valid)):
+                self._stage_asfa_slice(
+                    packed_a_u32,
+                    scale_storage,
+                    w13_sfb_rp,
+                    smem_base,
+                    Int32(half),
+                    a_tid,
+                    valid[half],
+                    tok[half][0],
+                    tok[half][1],
+                    tok[half][2],
+                    tok[half][3],
+                    tok[half][4],
+                    a_smem[0],
+                    a_smem[1],
+                    a_smem[2],
+                    a_smem[3],
+                    my_sfb_word_base,
+                    k64_slice,
+                    k64_slice & Int32(1),
+                    stage_sfb=False,
+                )
+        if stage_sfb != Int32(0):
             self._stage_asfa_slice(
                 packed_a_u32,
                 scale_storage,
                 w13_sfb_rp,
                 smem_base,
-                Int32(half),
-                h_tid,
-                valid0 if cutlass.const_expr(half == 0) else valid1,
-                tok[0],
-                tok[1],
-                tok[2],
-                tok[3],
-                tok[4],
-                a_smem[0],
-                a_smem[1],
-                a_smem[2],
-                a_smem[3],
+                Int32(0),
+                lane,
+                Int32(0),
+                Int32(0),
+                Int32(0),
+                Int32(0),
+                Int32(0),
+                Int32(0),
+                Int32(0),
+                Int32(0),
+                Int32(0),
+                Int32(0),
                 my_sfb_word_base,
                 k64_slice,
                 k64_slice & Int32(1),
@@ -3962,10 +4025,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 csf_base_word,
                 csf_sec,
                 csf_row_group,
+                stage_a=False,
             )
 
     @cute.jit
-    def _producer_run_pair(
+    def _producer_run_slices(
         self,
         packed_a_u32: cute.Tensor,
         scale_storage: cute.Tensor,
@@ -3975,12 +4039,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         expert_rate: cute.Tensor,
         expert_base: cute.Tensor,
         smem_base: Int32,
-        tid: Int32,
-        warp_idx: Int32,
+        producer: Int32,
         input_k128_tiles: Int32,
         intermediate_tiles: Int32,
         packed_w13_tiles: Int32,
+        m128: cutlass.Constexpr[bool],
     ):
+        """M128: two producers with four N16 pairs. M64: four with two, the last two stage the input."""
         z = _p8_licm_fence_i32(Int32(0))
         meta_base = smem_base + Int32(self.coop_task_meta_offset) + z
         tile0 = Int32(ld_shared_u32(meta_base))
@@ -3990,14 +4055,31 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         valid0 = Int32(ld_shared_u32(meta_base + Int32(16)))
         valid1 = Int32(ld_shared_u32(meta_base + Int32(20)))
 
-        h_tid = tid - Int32(32 * self.m128_consumers)
-        lane = tid & Int32(31)
-        pair_base = (warp_idx - Int32(self.m128_consumers)) << Int32(2)
-        input_k64_tiles = input_k128_tiles << Int32(1)
+        lane = _p8_laneid()
+        producer_u = cute.arch.make_warp_uniform(producer)
+        n16_pairs = 4 if cutlass.const_expr(m128) else 2
+        first_n16 = cute.arch.make_warp_uniform(producer_u * Int32(n16_pairs))
+        input_k64_tiles = cute.arch.make_warp_uniform(input_k128_tiles << Int32(1))
         words_per_token = input_k128_tiles * Int32(32)
 
-        vec = h_tid & Int32(3)
-        row0 = h_tid >> Int32(2)
+        first_a_warp = 0 if cutlass.const_expr(m128) else 2
+        stage_a = Int32(0)
+        if producer_u >= Int32(first_a_warp):
+            stage_a = Int32(1)
+        stage_a = cute.arch.make_warp_uniform(stage_a)
+        stage_sfb = Int32(0)
+        if producer_u == Int32(0):
+            stage_sfb = Int32(1)
+        stage_sfb = cute.arch.make_warp_uniform(stage_sfb)
+        # Warps without input rows keep thread 0 and no valid row, so they look up no token.
+        a_tid = lane
+        if stage_a == Int32(0):
+            a_tid = Int32(0)
+        else:
+            a_tid = ((producer_u - Int32(first_a_warp)) << Int32(5)) + lane
+
+        vec = a_tid & Int32(3)
+        row0 = a_tid >> Int32(2)
         a_smem0 = (row0 << Int32(6)) + ((vec ^ (row0 & Int32(3))) << Int32(4))
         a_smem = (
             a_smem0,
@@ -4005,15 +4087,24 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             a_smem0 + Int32(2048),
             a_smem0 + Int32(3072),
         )
+        if stage_a == Int32(0):
+            valid0 = Int32(0)
+            valid1 = Int32(0)
         tok0 = self._pair_row_sources(
-            token_map, tile0 * Int32(64), h_tid, valid0, words_per_token, input_k128_tiles
+            token_map, tile0 * Int32(64), a_tid, valid0, words_per_token, input_k128_tiles
         )
-        tok1 = self._pair_row_sources(
-            token_map, tile1 * Int32(64), h_tid, valid1, words_per_token, input_k128_tiles
-        )
+        if cutlass.const_expr(m128):
+            tok1 = self._pair_row_sources(
+                token_map, tile1 * Int32(64), a_tid, valid1, words_per_token, input_k128_tiles
+            )
+            valid = (valid0, valid1)
+            tok = (tok0, tok1)
+        else:
+            valid = (valid0,)
+            tok = (tok0,)
 
         my_sfb_word_base = Int64(0)
-        if h_tid < Int32(32):
+        if stage_sfb != Int32(0):
             if cutlass.const_expr(self.csf_inline):
                 my_sfb_word_base = (
                     (Int64(output_tile) << Int64(48))
@@ -4029,43 +4120,45 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     * input_k128_tiles
                     * Int32(256)
                     + (output_tile & Int32(1)) * Int32(128)
-                    + (h_tid << Int32(2))
+                    + (lane << Int32(2))
                 )
 
         # One rate per expert: dispatch once, outside the K loop.
         expert_u = cute.arch.make_warp_uniform(expert_idx)
         rate_code = cute.arch.make_warp_uniform(expert_rate[expert_u].to(Int32))
+        rate_code = cute.arch.make_warp_uniform(rate_code & Int32(3))
         stream_base = expert_base[expert_u].to(Int64)
         for code in cutlass.range_constexpr(4):
             tile_u32 = (16, 20, 24, 32)[code]
             if rate_code == Int32(code):
-                self._producer_kloop_pair(
+                self._producer_kloop_slices(
                     packed_a_u32,
                     scale_storage,
                     w13_rp,
                     w13_sfb_rp,
                     smem_base,
-                    h_tid,
                     lane,
-                    pair_base,
-                    valid0,
-                    valid1,
-                    tok0,
-                    tok1,
+                    first_n16,
+                    a_tid,
+                    stage_a,
+                    stage_sfb,
+                    valid,
+                    tok,
                     a_smem,
                     stream_base + Int64(output_tile * Int32(8)) * Int64(tile_u32),
                     intermediate_tiles * Int32(8 * tile_u32),
                     my_sfb_word_base,
                     input_k64_tiles,
+                    n16_pairs,
                     code,
                     tile_u32,
                 )
 
         cute.arch.cp_async_wait_group(0)
         cute.arch.fence_proxy("async.shared", space="cta")
-        if input_k64_tiles >= Int32(1):
-            _p8_bar_sync(3, 192)
-            _p8_bar_sync(4, 192)
+        # The consumers leave the last two slices before anyone writes the epilogue tile.
+        _p8_bar_sync(3, 192)
+        _p8_bar_sync(4, 192)
         _p8_bar_arrive(6, 192)
 
     @cute.jit
@@ -4158,11 +4251,15 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         n_blk = 8 if cutlass.const_expr(m128) else 4
         n_passes = 1 if cutlass.const_expr(m128) else 2
         n_shift = 10 if cutlass.const_expr(m128) else 11
-        dec_b_u = cute.arch.make_warp_uniform(
-            smem_u + Int32(self.coop_dec_b_start) + (warp_u << Int32(n_shift))
-        )
         k64_slice = cute.arch.make_warp_uniform(Int32(0))
         while k64_slice < k64_end:
+            slot = cute.arch.make_warp_uniform(k64_slice & Int32(1))
+            dec_b_u = cute.arch.make_warp_uniform(
+                smem_u
+                + Int32(self.coop_dec_b_start)
+                + slot * Int32(2 * int(self.coop_dec_b_slot_bytes))
+                + (warp_u << Int32(n_shift))
+            )
             stage_base = cute.arch.make_warp_uniform(
                 smem_u
                 + Int32(self.coop_stage_start)
@@ -4181,8 +4278,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             scale_shift = cute.arch.make_warp_uniform(
                 Uint32(k64_slice & Int32(1)) * Uint32(16)
             )
+            if slot == Int32(0):
+                _p8_bar_sync(1, 192)
+            else:
+                _p8_bar_sync(2, 192)
             for kb in cutlass.range_constexpr(2):
-                _p8_bar_sync(1 + kb, 192)
                 for half in cutlass.range_constexpr(n_passes):
                     ln = _p8_laneid_dep(Uint32(k64_slice))
                     if cutlass.const_expr(kb == 0 or not bool(m128)):
@@ -4210,7 +4310,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                             self._mma_pair_m16_n32(
                                 acc, a_ptr, sfa_ptr, scale_shift, b, sfb, blk, 4 * half, kb, use_e2m1
                             )
-                _p8_bar_arrive(3 + kb, 192)
+            if slot == Int32(0):
+                _p8_bar_arrive(3, 192)
+            else:
+                _p8_bar_arrive(4, 192)
             k64_slice = cute.arch.make_warp_uniform(k64_slice + Int32(1))
 
     @cute.jit
@@ -6572,7 +6675,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                                 smem_base, warp_idx, input_k64_tiles, False
                             )
                         else:
-                            self._producer_run_fc1_m64(
+                            self._producer_run_slices(
                                 packed_a_u32,
                                 scale_storage,
                                 w13_rp,
@@ -6581,18 +6684,18 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                                 expert_rate,
                                 expert_base,
                                 smem_base,
-                                _p8_tid_x(),
-                                warp_idx,
+                                warp_idx - Int32(self.m64_consumers),
                                 input_k128_u,
                                 inter_tiles_u,
                                 packed_w13_u,
+                                False,
                             )
                     elif warp_idx < Int32(self.m128_consumers):
                         self._consumer_run_pair(
                             smem_base, warp_idx, input_k64_tiles, True
                         )
                     else:
-                        self._producer_run_pair(
+                        self._producer_run_slices(
                             packed_a_u32,
                             scale_storage,
                             w13_rp,
@@ -6601,11 +6704,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                             expert_rate,
                             expert_base,
                             smem_base,
-                            _p8_tid_x(),
-                            warp_idx,
+                            warp_idx - Int32(self.m128_consumers),
                             input_k128_u,
                             inter_tiles_u,
                             packed_w13_u,
+                            True,
                         )
                     cute.arch.sync_threads()
                     # tile1 follows tile0, and a second half exists only behind 64 rows.

@@ -468,6 +468,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             ("npk_window_extract", 2),
             ("fc1_ctas_per_sm", 2 if spec.is_ungated and len(spec.rate_set) > 1 and not small_m else 1),
             ("fc1_finish_rows", 8 if spec.is_ungated and len(spec.rate_set) > 1 and not small_m else 1),
+            ("fc1_slice_handover", 1 if spec.is_ungated and len(spec.rate_set) > 1 and not small_m else 0),
             ("compact_input_storage", int(spec.compact_input_storage and not small_m)),
             ("csf_inline_scales", int(spec.csf_inline_scales)),
             ("fp16_route_output", int(fp16_route)),
